@@ -710,7 +710,34 @@ func (r *configWatchRegistrar) addOne(path string, done <-chan struct{}) bool {
 		fmt.Fprintf(r.stderr, "config watcher: cannot watch %s: %v\n", path, err) //nolint:errcheck // best-effort stderr
 		return false
 	}
+	r.removeIgnoredChildren(path)
 	return true
+}
+
+// removeIgnoredChildren drops the watches that fsnotify's kqueue backend
+// (macOS/BSD) puts on every direct child of a directory passed to watcher.Add
+// (see its watchDirectoryFiles), for the children
+// shouldIgnoreConfigWatchEvent excludes. The removal does not last: fsnotify
+// forgets a removed child, so the next change in dir watches it again (one
+// read fd per child, not accumulating; its events stay filtered by name).
+// inotify (Linux) has no per-child watches, so nothing changes there.
+func (r *configWatchRegistrar) removeIgnoredChildren(dir string) {
+	// vazio → nothing to un-watch; falhou/ilegível → remove nothing (watches stay as Add left them), logged unless dir is a plain file.
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		if !errors.Is(err, syscall.ENOTDIR) {
+			fmt.Fprintf(r.stderr, "config watcher: cannot list %s to drop ignored watches: %v\n", dir, err) //nolint:errcheck // best-effort stderr
+		}
+		return
+	}
+	for _, e := range entries {
+		child := filepath.Join(dir, e.Name())
+		if !shouldIgnoreConfigWatchEvent(child) {
+			continue
+		}
+		// Error ignored: the child may never have been watched (permission denied, socket, pipe).
+		_ = r.watcher.Remove(child) //nolint:errcheck // best-effort
+	}
 }
 
 func (r *configWatchRegistrar) markRecursiveRoot(root string) {
@@ -892,12 +919,16 @@ func shouldIgnoreConfigWatchEvent(path string) bool {
 	}
 	sepGC := string(filepath.Separator) + ".gc"
 	sepBeads := string(filepath.Separator) + ".beads"
+	sepDoltBackup := string(filepath.Separator) + ".dolt-backup"
 	return clean == ".gc" ||
 		clean == ".beads" ||
+		clean == ".dolt-backup" ||
 		strings.HasSuffix(clean, sepGC) ||
 		strings.HasSuffix(clean, sepBeads) ||
+		strings.HasSuffix(clean, sepDoltBackup) ||
 		strings.Contains(clean, sepGC+string(filepath.Separator)) ||
-		strings.Contains(clean, sepBeads+string(filepath.Separator))
+		strings.Contains(clean, sepBeads+string(filepath.Separator)) ||
+		strings.Contains(clean, sepDoltBackup+string(filepath.Separator))
 }
 
 // reloadResult holds the result of a config reload attempt.

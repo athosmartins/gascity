@@ -9,6 +9,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	goruntime "runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -16,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/fsnotify/fsnotify"
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/citylayout"
 	"github.com/gastownhall/gascity/internal/config"
@@ -939,6 +941,160 @@ func TestWatchConfigDirs_CityRootIgnoresRuntimeTraceWrites(t *testing.T) {
 	awaitClose(t, pokeCh, "watcher poke after legacy city-root trace write")
 	if !dirty.Load() {
 		t.Fatalf("dirty flag not set after legacy city-root trace write; stderr=%q", stderr.String())
+	}
+}
+
+// TestWatchConfigDirs_CityRootIgnoresDoltBackupWrites guards ga-jg1sg8:
+// .dolt-backup is Dolt backup data, never config, so it must not count as a
+// config change. Mirrors TestWatchConfigDirs_CityRootIgnoresRuntimeTraceWrites.
+// The city-root watch is shallow, so writes inside .dolt-backup do not reach it
+// even without the filter: the shouldIgnoreConfigWatchEvent assertions are
+// what fail without the exclusion; the rotation below is a regression guard,
+// and the last write shows real config files are still seen.
+func TestWatchConfigDirs_CityRootIgnoresDoltBackupWrites(t *testing.T) {
+	old := debounceDelay
+	debounceDelay = 5 * time.Millisecond
+	t.Cleanup(func() { debounceDelay = old })
+
+	dir := t.TempDir()
+	backupDBDir := filepath.Join(dir, ".dolt-backup", "hq")
+	if err := os.MkdirAll(backupDBDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll .dolt-backup/hq: %v", err)
+	}
+	backupFile := filepath.Join(backupDBDir, "manifest")
+	if err := os.WriteFile(backupFile, []byte("first\n"), 0o644); err != nil {
+		t.Fatalf("seed backup file: %v", err)
+	}
+	unrelatedFile := filepath.Join(dir, "dolt-backup-notice.txt")
+
+	if !shouldIgnoreConfigWatchEvent(filepath.Join(dir, ".dolt-backup")) {
+		t.Fatalf("shouldIgnoreConfigWatchEvent(%q) = false, want true", filepath.Join(dir, ".dolt-backup"))
+	}
+	if !shouldIgnoreConfigWatchEvent(backupFile) {
+		t.Fatalf("shouldIgnoreConfigWatchEvent(%q) = false, want true", backupFile)
+	}
+	if shouldIgnoreConfigWatchEvent(unrelatedFile) {
+		t.Fatalf("shouldIgnoreConfigWatchEvent(%q) = true, want false", unrelatedFile)
+	}
+
+	var dirty atomic.Bool
+	pokeCh := make(chan struct{}, 1)
+	var stderr bytes.Buffer
+	cleanup := watchConfigTargets([]config.WatchTarget{{Path: dir, DiscoverConventions: true}}, &dirty, pokeCh, &stderr)
+	defer cleanup()
+
+	select {
+	case <-pokeCh:
+	default:
+	}
+	dirty.Store(false)
+
+	// Simulate a backup rotation cycle: sync writes, then an atomic-ish
+	// rename swap (new -> current, current -> old), the pattern the
+	// production backup-status script uses.
+	if err := os.WriteFile(backupFile, []byte("second\n"), 0o644); err != nil {
+		t.Fatalf("rewrite backup file: %v", err)
+	}
+	newDir := filepath.Join(dir, ".dolt-backup", "hq.new")
+	if err := os.MkdirAll(newDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll hq.new: %v", err)
+	}
+	oldDir := filepath.Join(dir, ".dolt-backup", "hq.old")
+	if err := os.Rename(backupDBDir, oldDir); err != nil {
+		t.Fatalf("rotate hq -> hq.old: %v", err)
+	}
+	if err := os.Rename(newDir, backupDBDir); err != nil {
+		t.Fatalf("rotate hq.new -> hq: %v", err)
+	}
+
+	select {
+	case <-pokeCh:
+		t.Fatalf("unexpected watcher poke after .dolt-backup rotation; stderr=%q", stderr.String())
+	case <-time.After(250 * time.Millisecond):
+	}
+	if dirty.Load() {
+		t.Fatalf("dirty flag set after .dolt-backup rotation; stderr=%q", stderr.String())
+	}
+
+	// A real, config-relevant city-root write must still be detected.
+	dirty.Store(false)
+	if err := os.WriteFile(unrelatedFile, []byte("hello\n"), 0o644); err != nil {
+		t.Fatalf("write unrelated city-root file: %v", err)
+	}
+	awaitClose(t, pokeCh, "watcher poke after unrelated city-root write")
+	if !dirty.Load() {
+		t.Fatalf("dirty flag not set after unrelated city-root write; stderr=%q", stderr.String())
+	}
+}
+
+// TestConfigWatchRegistrar_DoesNotWatchDoltBackupChildren asserts that right
+// after the city root is added, fsnotify holds no watch on .dolt-backup. On
+// kqueue backends (macOS/BSD), Watcher.Add() on a directory also watches every
+// direct child (fsnotify's watchDirectoryFiles): one read fd on .dolt-backup
+// itself, not on its contents. removeIgnoredChildren drops that watch. The
+// test checks only the moment after registration: the next entry change in the
+// root makes fsnotify watch .dolt-backup again.
+//
+// This checks fsnotify's own watch registry via Remove()'s return value
+// (ErrNonExistentWatch means "never watched", nil means "was watched, and
+// just got un-watched") rather than counting real process fds: a fd-number
+// proxy (the lowest-free-slot number handed back by opening a fresh file)
+// turned out too noisy to assert on reliably in this binary — cmd/gc pulls
+// in Dolt, Kubernetes clients, AWS SDK, and OpenTelemetry, all of which
+// have their own eager init() goroutines and connection pools opening and
+// closing fds in the background, unrelated to this watcher. Remove()'s
+// return value has no such noise: it reads fsnotify's internal
+// byPath map directly. fsnotify.Watcher.WatchList() cannot be used for
+// this either — it only reports paths the CALLER explicitly passed to
+// Add(), not the kqueue backend's auto-watched shallow children
+// (verified empirically: WatchList() stayed empty of .dolt-backup even on
+// the unfixed code, because that auto-watch is invisible to it).
+func TestConfigWatchRegistrar_DoesNotWatchDoltBackupChildren(t *testing.T) {
+	if goruntime.GOOS != "darwin" {
+		t.Skip("per-child watches exist only on fsnotify's kqueue backend; on inotify the agents/ sanity check cannot hold")
+	}
+	dir := t.TempDir()
+	for _, rel := range []string{
+		filepath.Join(".dolt-backup", "hq", "manifest"),
+		filepath.Join(".dolt-backup", "gastown", "manifest"),
+		filepath.Join("agents", "batista-lx", "agent.toml"),
+	} {
+		full := filepath.Join(dir, rel)
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatalf("MkdirAll %s: %v", filepath.Dir(full), err)
+		}
+		if err := os.WriteFile(full, []byte("x"), 0o644); err != nil {
+			t.Fatalf("seed %s: %v", full, err)
+		}
+	}
+
+	watcher, err := fsnotify.NewWatcher()
+	if err != nil {
+		t.Fatalf("fsnotify.NewWatcher: %v", err)
+	}
+	defer watcher.Close()
+
+	var stderr bytes.Buffer
+	registrar := newConfigWatchRegistrar(watcher, &stderr)
+	done := make(chan struct{})
+	defer close(done)
+
+	// Matches how the real city root is registered:
+	// WatchTarget{Recursive: false, DiscoverConventions: true}.
+	if !registrar.addPath(dir, false, done) {
+		t.Fatalf("addPath(%q) = false; stderr=%q", dir, stderr.String())
+	}
+
+	doltBackupDir := filepath.Join(dir, ".dolt-backup")
+	if err := watcher.Remove(doltBackupDir); !errors.Is(err, fsnotify.ErrNonExistentWatch) {
+		t.Fatalf("watcher.Remove(%q) = %v, want ErrNonExistentWatch (i.e. it should never have been auto-watched); stderr=%q", doltBackupDir, err, stderr.String())
+	}
+
+	// Sanity check the assertion isn't vacuous: a legitimate, non-excluded
+	// child of the city root (agents/) must still be watched.
+	agentsDir := filepath.Join(dir, "agents")
+	if err := watcher.Remove(agentsDir); err != nil {
+		t.Fatalf("watcher.Remove(%q) = %v, want nil (agents/ is not excluded and should have been auto-watched); stderr=%q", agentsDir, err, stderr.String())
 	}
 }
 
@@ -2178,3 +2334,50 @@ func TestTryReloadConfig_IncludesBuiltinPackOrders(t *testing.T) {
 }
 
 func (osFS) Chmod(name string, mode os.FileMode) error { return os.Chmod(name, mode) }
+
+// TestConfigWatchRegistrar_UnlistableDirKeepsWatches covers the failed os.ReadDir
+// in removeIgnoredChildren: an unlistable directory is logged and drops no watch
+// (it is not an empty one); a plain-file target, normal for addPath, is silent.
+func TestConfigWatchRegistrar_UnlistableDirKeepsWatches(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores directory permissions")
+	}
+	dir := t.TempDir()
+	parent := filepath.Join(dir, "city")
+	backup := filepath.Join(parent, ".dolt-backup")
+	if err := os.MkdirAll(backup, 0o755); err != nil {
+		t.Fatalf("MkdirAll %s: %v", backup, err)
+	}
+	file := filepath.Join(dir, "city.toml")
+	if err := os.WriteFile(file, []byte("x"), 0o644); err != nil {
+		t.Fatalf("seed %s: %v", file, err)
+	}
+	watcher, err := fsnotify.NewWatcher()
+	if err != nil {
+		t.Fatalf("fsnotify.NewWatcher: %v", err)
+	}
+	defer watcher.Close() //nolint:errcheck // test cleanup
+	if err := watcher.Add(backup); err != nil {
+		t.Fatalf("watcher.Add(%q): %v", backup, err)
+	}
+
+	var stderr bytes.Buffer
+	registrar := newConfigWatchRegistrar(watcher, &stderr)
+
+	registrar.removeIgnoredChildren(file)
+	if stderr.Len() != 0 {
+		t.Fatalf("plain-file target logged %q, want silence", stderr.String())
+	}
+
+	if err := os.Chmod(parent, 0o000); err != nil {
+		t.Fatalf("chmod %s: %v", parent, err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(parent, 0o755) })
+	registrar.removeIgnoredChildren(parent)
+	if !strings.Contains(stderr.String(), "cannot list") {
+		t.Fatalf("unlistable dir: stderr=%q, want a \"cannot list\" line", stderr.String())
+	}
+	if err := watcher.Remove(backup); err != nil {
+		t.Fatalf("watcher.Remove(%q) = %v, want nil (a failed listing must not drop watches)", backup, err)
+	}
+}
