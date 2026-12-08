@@ -2790,6 +2790,12 @@ func (cr *CityRuntime) loadSessionBeadSnapshotWithPartial() (*sessionBeadSnapsho
 		fmt.Fprintf(cr.stderr, "%s: loading session beads: %v\n", cr.logPrefix, err) //nolint:errcheck
 		return nil, true
 	}
+	// Every snapshot the controller takes is a look at the never-started pending
+	// creates in it; the first look starts a create's lease, so the stuck-creating
+	// reaper and the reconcile pass of the same tick give a create made after the
+	// previous tick's snapshot a whole lease window (ga-h2y6rsc). A failed load
+	// returned above and registers nothing.
+	notePendingCreatesSeenByTick(sessionBeads.Open(), clock.Real{})
 	return sessionBeads, false
 }
 

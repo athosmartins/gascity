@@ -2339,6 +2339,17 @@ func TestCollectAssignedWorkBeads_ReadyProbeStillRunsForOtherAssignees(t *testin
 	if err != nil {
 		t.Fatalf("create ready work bead: %v", err)
 	}
+	// Ready work for an assignee that already has in-progress work: the ready
+	// pass never looked at that assignee, and the single-read pass must not either.
+	skippedReady, err := store.Create(beads.Bead{
+		Title:    "ready work behind active assignee",
+		Type:     "task",
+		Status:   "open",
+		Assignee: "worker-active",
+	})
+	if err != nil {
+		t.Fatalf("create skipped ready work bead: %v", err)
+	}
 	snapshot := newSessionBeadSnapshot([]beads.Bead{activeSession, readySession})
 
 	got, _, _, partial := collectAssignedWorkBeadsWithStores(&config.City{}, store, nil, nil, snapshot)
@@ -2354,15 +2365,12 @@ func TestCollectAssignedWorkBeads_ReadyProbeStillRunsForOtherAssignees(t *testin
 			t.Fatalf("collected work IDs = %#v, want %s", gotIDs, want)
 		}
 	}
-	queried := make(map[string]bool)
-	for _, query := range store.readyQueries {
-		queried[query.Assignee] = true
+	if gotIDs[skippedReady.ID] {
+		t.Fatalf("collected work IDs = %#v, want no ready work for the assignee that already has in-progress work (%s)", gotIDs, skippedReady.ID)
 	}
-	if queried["worker-active"] || queried[activeSession.ID] {
-		t.Fatalf("Ready queries = %#v, want no probe for active assignee", store.readyQueries)
-	}
-	if !queried["worker-ready"] {
-		t.Fatalf("Ready queries = %#v, want probe for worker-ready", store.readyQueries)
+	// ga-h2y6rsc: one unfiltered read of the store instead of one probe per assignee.
+	if len(store.readyQueries) != 1 || store.readyQueries[0].Assignee != "" {
+		t.Fatalf("Ready queries = %#v, want exactly one unfiltered read", store.readyQueries)
 	}
 }
 
@@ -2412,12 +2420,9 @@ func TestCollectAssignedWorkBeads_ReadyProbeIncludesActiveSessionAssignees(t *te
 	if len(got) != 1 || got[0].ID != readyWork.ID {
 		t.Fatalf("got = %#v, want ready active-session work %s", got, readyWork.ID)
 	}
-	queried := make(map[string]bool)
-	for _, query := range store.readyQueries {
-		queried[query.Assignee] = true
-	}
-	if !queried["worker-active"] {
-		t.Fatalf("Ready queries = %#v, want probe for active session assignee", store.readyQueries)
+	// ga-h2y6rsc: the active session's assignee is covered by the one unfiltered read.
+	if len(store.readyQueries) != 1 || store.readyQueries[0].Assignee != "" {
+		t.Fatalf("Ready queries = %#v, want exactly one unfiltered read", store.readyQueries)
 	}
 }
 

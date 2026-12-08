@@ -1035,13 +1035,7 @@ func collectAssignedWorkBeadsWithStores(
 					errs = append(errs, fmt.Errorf("Ready(): %w", err))
 				}
 			} else {
-				for _, assignee := range assignees {
-					part, partErr := liveReadyForControllerDemandQuery(source.store, beads.ReadyQuery{Assignee: assignee, Limit: assignedWorkReadyLimit(cfg)})
-					if partErr != nil {
-						errs = append(errs, fmt.Errorf("Ready(assignee=%q): %w", assignee, partErr))
-					}
-					ready = append(ready, part...)
-				}
+				ready, errs = readyAssignedWorkByAssignee(source.store, assignees, assignedWorkReadyLimit(cfg))
 			}
 			var readyBeads []beads.Bead
 			var readyStores []beads.Store
@@ -1062,6 +1056,72 @@ func collectAssignedWorkBeadsWithStores(
 		}
 	}
 	return result, resultStores, resultStoreRefs, partial
+}
+
+// readyAssignedWorkByAssignee returns, for each assignee in the given order, the
+// first limit ready beads assigned to exactly that assignee, from ONE live Ready
+// read of the store (ga-h2y6rsc).
+//
+// It replaces one `bd ready --assignee X` subprocess per open session identity (~150
+// per store, every tick, serial). Under load each took 3-6 s, which made
+// demand_snapshot.load 140-590 s and the whole reconcile tick 10-13 min on 07/12; the
+// one unfiltered `bd ready --json --include-ephemeral --limit 0` is ~11 s on hq.
+// The result is the same set in the same order: BdStore.Ready passes --assignee X to
+// bd and then re-checks bead.Assignee == q.Assignee on the client, truncating at
+// q.Limit, and every store treats an empty Assignee as "no filter". Here the same
+// exact-match check and the same cut are applied per assignee to the single read.
+//
+// Three outcomes of that read, none of them folded into another:
+//   - answered: bucket it by assignee (an empty answer is "no assigned ready work");
+//   - failed (hard error): no beads and ONE error, so the caller marks the store
+//     partial and nothing is concluded from it. It does not fall back to ~150 more
+//     calls against a store that just failed;
+//   - partial (bd skipped corrupt beads): the unfiltered read cannot tell whether a
+//     skipped bead was assigned, and one corrupt ready bead would otherwise mark every
+//     tick partial for good. Fall back to the per-assignee reads, where a corrupt bead
+//     only matters to the assignee it belongs to, exactly as before this change.
+func readyAssignedWorkByAssignee(store beads.Store, assignees []string, limit int) ([]beads.Bead, []error) {
+	all, err := liveReadyForControllerDemandQuery(store, beads.ReadyQuery{})
+	if err != nil {
+		if beads.IsPartialResult(err) {
+			return readyAssignedWorkPerAssignee(store, assignees, limit)
+		}
+		return nil, []error{fmt.Errorf("Ready(): %w", err)}
+	}
+	want := make(map[string]struct{}, len(assignees))
+	for _, assignee := range assignees {
+		want[assignee] = struct{}{}
+	}
+	byAssignee := make(map[string][]beads.Bead, len(assignees))
+	for _, b := range all {
+		if _, ok := want[b.Assignee]; !ok {
+			continue
+		}
+		if limit > 0 && len(byAssignee[b.Assignee]) >= limit {
+			continue
+		}
+		byAssignee[b.Assignee] = append(byAssignee[b.Assignee], b)
+	}
+	var ready []beads.Bead
+	for _, assignee := range assignees {
+		ready = append(ready, byAssignee[assignee]...)
+	}
+	return ready, nil
+}
+
+// readyAssignedWorkPerAssignee is the original one-read-per-assignee probe, kept for
+// the partial-result fallback of readyAssignedWorkByAssignee.
+func readyAssignedWorkPerAssignee(store beads.Store, assignees []string, limit int) ([]beads.Bead, []error) {
+	var ready []beads.Bead
+	var errs []error
+	for _, assignee := range assignees {
+		part, partErr := liveReadyForControllerDemandQuery(store, beads.ReadyQuery{Assignee: assignee, Limit: limit})
+		if partErr != nil {
+			errs = append(errs, fmt.Errorf("Ready(assignee=%q): %w", assignee, partErr))
+		}
+		ready = append(ready, part...)
+	}
+	return ready, errs
 }
 
 func assignedWorkReadyLimit(cfg *config.City) int {

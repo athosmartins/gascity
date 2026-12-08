@@ -660,6 +660,12 @@ func pendingCreateNeverStartedLeaseExpired(session beads.Bead, clk clock.Clock) 
 	if started, ok := parseRFC3339Metadata(session.Metadata["pending_create_started_at"]); ok {
 		anchor = started
 	}
+	// A create no tick had examined yet cannot be dead (ga-h2y6rsc): count the
+	// lease from the first tick that saw it when that is later than the stamp.
+	// Not registered (unit tests, CLI) -> the stamp alone, as before.
+	if seen, ok := pendingCreateFirstSeenAt(session); ok && seen.After(anchor) {
+		anchor = seen
+	}
 	if anchor.IsZero() {
 		return true
 	}
