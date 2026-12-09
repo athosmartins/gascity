@@ -1665,10 +1665,24 @@ func (m *Manager) autoSessionName(template, beadID string) string {
 		return sessionNameFor(beadID)
 	}
 	if m != nil && m.store != nil {
+		// vazio → the readable name is free, use it; falhou/ilegível (store read
+		// error) → still use it, and say so in the log; ocupado (ErrSessionNameExists)
+		// → the guaranteed-unique legacy form.
+		//
+		// ga-grgi631: "could not read the store" is NOT "the name is taken". The
+		// hybrid session provider picks the host by NAME (remote_match, e.g.
+		// "-remote-"), and the legacy "s-<beadID>" form carries no role: a
+		// remote-only reviewer whose uniqueness read failed (Dolt timing out right
+		// after a reboot) was named "s-ga-wisp-…", kept on the mini's tmux and
+		// refused there, for ~1 h. The readable name is built from the bead's own
+		// unique id, so a read error cannot make it collide with another bead.
 		if err := ensureSessionNameAvailableForSelf(m.store, readable, beadID); err != nil {
-			// Extremely unlikely (the bead-ID tail makes the name unique), but
-			// never risk a collision: fall back to the guaranteed-unique form.
-			return sessionNameFor(beadID)
+			if errors.Is(err, ErrSessionNameExists) {
+				// Extremely unlikely (the bead-ID tail makes the name unique), but
+				// never risk a collision: fall back to the guaranteed-unique form.
+				return sessionNameFor(beadID)
+			}
+			log.Printf("session: autoSessionName(%q, %q): could not check whether %q is free (%v); keeping the readable name so the role stays in the name", template, beadID, readable, err)
 		}
 	}
 	return readable
