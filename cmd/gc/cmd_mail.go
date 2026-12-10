@@ -609,7 +609,12 @@ func routeMailCheck(_ string, args []string, inject bool, hookFormat string, c *
 		recipient = strings.TrimSpace(args[0])
 	}
 	if inject {
-		if c != nil {
+		// ga-y89x2da: the inject hook runs on EVERY turn of every agent. Its API probe gives the supervisor
+		// 500 ms for a mail list that takes seconds on a loaded store, then abandons it; the supervisor's
+		// canceled query closes its Dolt connection mid-statement ("client connection went away"), ~10/min
+		// citywide, and the local read below runs anyway. The probe only feeds a degraded-read notice, so it
+		// is off unless GC_MAIL_CHECK_INJECT_API_PROBE=1.
+		if c != nil && os.Getenv("GC_MAIL_CHECK_INJECT_API_PROBE") == "1" {
 			cr, err := listMailInboxBounded(c, recipient, mailCheckInjectAPIReadTimeout)
 			if err == nil {
 				if mailListHasPartial(cr.Body) {

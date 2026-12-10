@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -3880,6 +3881,7 @@ func TestRouteMailCountPartialStoreSlowJSONReturnsError(t *testing.T) {
 
 func TestRouteMailCheckInjectStoreSlowEmitsDegradedNotice(t *testing.T) {
 	cityPath := writeMailTestCity(t)
+	t.Setenv("GC_MAIL_CHECK_INJECT_API_PROBE", "1") // ga-y89x2da: the probe is opt-in (set after the city helper, which resets GC_* env)
 	t.Setenv("GC_DEBUG", "1")
 	srv := httptest.NewServer(mailProblemHandler(http.StatusServiceUnavailable, "store_slow: mail read timed out after 8s")(t))
 	defer srv.Close()
@@ -3901,6 +3903,7 @@ func TestRouteMailCheckInjectStoreSlowEmitsDegradedNotice(t *testing.T) {
 
 func TestRouteMailCheckPartialStoreSlowInjectEmitsDegradedNotice(t *testing.T) {
 	cityPath := writeMailTestCity(t)
+	t.Setenv("GC_MAIL_CHECK_INJECT_API_PROBE", "1") // ga-y89x2da: the probe is opt-in (set after the city helper, which resets GC_* env)
 	t.Setenv("GC_DEBUG", "1")
 	srv := httptest.NewServer(partialStoreSlowMailCheckHandler(t))
 	defer srv.Close()
@@ -3940,6 +3943,7 @@ func TestRouteMailCheckPartialStoreSlowNonInjectReturnsError(t *testing.T) {
 
 func TestRouteMailCheckPartialProviderErrorInjectEmitsDegradedNotice(t *testing.T) {
 	cityPath := writeMailTestCity(t)
+	t.Setenv("GC_MAIL_CHECK_INJECT_API_PROBE", "1") // ga-y89x2da: the probe is opt-in (set after the city helper, which resets GC_* env)
 	t.Setenv("GC_DEBUG", "1")
 	srv := httptest.NewServer(partialProviderErrorMailCheckHandler(t))
 	defer srv.Close()
@@ -4371,5 +4375,26 @@ func TestRouteMailCount_StaleBannerOver30s(t *testing.T) {
 	}
 	if !strings.Contains(stdout.String(), "cache age:") {
 		t.Errorf("stdout missing stale banner:\n%s", stdout.String())
+	}
+}
+
+// ga-y89x2da: the inject hook runs every turn of every agent; by default it must not
+// probe the supervisor API at all (the probe abandoned a slow mail list each turn and the
+// supervisor's canceled query cut its Dolt connection). Opt back in with
+// GC_MAIL_CHECK_INJECT_API_PROBE=1.
+func TestRouteMailCheckInjectSkipsAPIProbeByDefault(t *testing.T) {
+	cityPath := writeMailTestCity(t)
+	t.Setenv("GC_MAIL_CHECK_INJECT_API_PROBE", "")
+	var hits int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&hits, 1)
+		http.Error(w, "should not be called", http.StatusInternalServerError)
+	}))
+	defer srv.Close()
+	c := api.NewCityScopedClient(srv.URL, "test-city")
+	var stdout, stderr bytes.Buffer
+	_ = routeMailCheck(cityPath, []string{"mayor"}, true, "", c, "", &stdout, &stderr)
+	if n := atomic.LoadInt32(&hits); n != 0 {
+		t.Fatalf("inject mail check called the API %d time(s) with the probe off; want 0", n)
 	}
 }
