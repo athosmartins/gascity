@@ -291,7 +291,7 @@ func BuildIssueFilterClauses(query string, filter types.IssueFilter, tables Filt
 	}
 
 	var err error
-	whereClauses, args, err = AppendMetadataClauses(whereClauses, args, filter.HasMetadataKey, filter.MetadataFields)
+	whereClauses, args, err = AppendMetadataClausesFor(whereClauses, args, filter.HasMetadataKey, filter.MetadataFields, tables.SessionNameColumn)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -302,6 +302,20 @@ func BuildIssueFilterClauses(query string, filter types.IssueFilter, tables Filt
 // AppendMetadataClauses appends JSON metadata predicates (has-key and exact
 // field matches, keys in sorted order) to an existing clause/arg list.
 func AppendMetadataClauses(where []string, args []any, hasKey string, fields map[string]string) ([]string, []any, error) {
+	return AppendMetadataClausesFor(where, args, hasKey, fields, false)
+}
+
+// AppendMetadataClausesFor is AppendMetadataClauses plus the ga-lb4cccm
+// accelerator: with sessionNameColumn true, an equality on the session_name
+// key ALSO emits `gc_session_name = ?` so Dolt answers it with an index range
+// instead of a scan of every row. The JSON predicate is kept right after it,
+// unchanged, so the row set is exactly what it was without the column: the
+// column only narrows (it is VARCHAR(255), so long values are truncated and
+// can collide; the JSON predicate removes the collisions).
+//
+// vazio → sessionNameColumn false, nothing changes; falhou/ilegível → the
+// caller could not tell whether the column exists and passes false.
+func AppendMetadataClausesFor(where []string, args []any, hasKey string, fields map[string]string, sessionNameColumn bool) ([]string, []any, error) {
 	if hasKey != "" {
 		if err := storage.ValidateMetadataKey(hasKey); err != nil {
 			return nil, nil, err
@@ -318,6 +332,10 @@ func AppendMetadataClauses(where []string, args []any, hasKey string, fields map
 		for _, k := range keys {
 			if err := storage.ValidateMetadataKey(k); err != nil {
 				return nil, nil, err
+			}
+			if sessionNameColumn && k == SessionNameMetadataKey {
+				where = append(where, SessionNameColumnName+" = ?")
+				args = append(args, truncateRunes(fields[k], SessionNameColumnWidth))
 			}
 			where = append(where, "JSON_UNQUOTE(JSON_EXTRACT(metadata, ?)) = ?")
 			args = append(args, storage.JSONMetadataPath(k), fields[k])
@@ -364,4 +382,20 @@ func LooksLikeIssueID(query string) bool {
 		}
 	}
 	return true
+}
+
+// truncateRunes returns the first n characters (not bytes) of s, matching the
+// LEFT(value, n) that bounds the generated column.
+func truncateRunes(s string, n int) string {
+	if len(s) <= n { // fewer bytes than n implies fewer characters
+		return s
+	}
+	i := 0
+	for pos := range s {
+		if i == n {
+			return s[:pos]
+		}
+		i++
+	}
+	return s
 }

@@ -20,7 +20,30 @@ type FilterTables struct {
 	Labels       string // "labels" or "wisp_labels"
 	Dependencies string // "dependencies" or "wisp_dependencies"
 	Comments     string // "comments" or "wisp_comments"
+
+	// SessionNameColumn is true when THIS database carries the generated,
+	// indexed column SessionNameColumnName on Main (ga-lb4cccm). It is decided
+	// per database and per call by the executor (issueops probes the schema);
+	// the package-level IssuesFilterTables/WispsFilterTables leave it false, so
+	// every caller that does not probe keeps the plain JSON_EXTRACT lookup.
+	SessionNameColumn bool
 }
+
+// SessionNameMetadataKey is the metadata key whose equality lookups the
+// SessionNameColumnName column accelerates.
+const SessionNameMetadataKey = "session_name"
+
+// SessionNameColumnName is the VIRTUAL generated column over
+// LEFT(JSON_UNQUOTE(JSON_EXTRACT(metadata,'$."session_name"')), 255), VARCHAR(255)
+// with an index, created by ops DDL (docs/pending-engine-window/
+// ga-lb4cccm-*.README.md), NOT by a numbered beads migration. Dolt does not use
+// an index on a generated column when the query repeats the JSON expression;
+// it does when the query compares the column itself.
+const SessionNameColumnName = "gc_session_name"
+
+// SessionNameColumnWidth is the VARCHAR width of SessionNameColumnName; the
+// column holds the first SessionNameColumnWidth characters of the value.
+const SessionNameColumnWidth = 255
 
 var (
 	IssuesFilterTables = FilterTables{Main: "issues", Labels: "labels", Dependencies: "dependencies", Comments: "comments"}
