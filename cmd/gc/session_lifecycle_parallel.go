@@ -2265,6 +2265,16 @@ func executePlannedStartsTraced(
 			return 0
 		}
 	}
+	// ga-cteherb: in-flight start claims this call still owns. A claim is
+	// handed to the async start goroutine once its start is enqueued (and
+	// released when the outcome is committed); every claim of a start that
+	// was abandoned is released here at the latest.
+	ownedClaims := map[string]func(){}
+	defer func() {
+		for _, releaseClaim := range ownedClaims {
+			releaseClaim()
+		}
+	}()
 	cbCfg, cbEnabled := sessionCircuitBreakerConfigFromCity(cfg)
 	var cb *sessionCircuitBreaker
 	if cbEnabled {
@@ -2347,11 +2357,28 @@ func executePlannedStartsTraced(
 					logLifecycleOutcome(stderr, "start", wave, candidate.name(), candidate.logicalTemplate(cfg), "blocked_on_dependencies", time.Time{}, time.Time{}, nil)
 					continue
 				}
+				var claimRelease func()
+				if startOpts.laneGuard != nil {
+					name := candidate.name()
+					if !startOpts.laneGuard.claim(name) {
+						logLifecycleOutcome(stderr, "start", wave, name, candidate.logicalTemplate(cfg), "start_already_in_flight", time.Time{}, time.Time{}, nil)
+						continue
+					}
+					claimRelease = sync.OnceFunc(func() { startOpts.laneGuard.release(name) })
+					ownedClaims[name] = claimRelease
+				}
 				var release func()
 				var done func()
 				if startOpts.async {
 					var tracking bool
 					done, tracking = startOpts.asyncTracker.start()
+					if tracking && claimRelease != nil {
+						trackerDone := done
+						done = func() {
+							trackerDone()
+							claimRelease()
+						}
+					}
 					if !tracking {
 						logLifecycleOutcome(stderr, "start", wave, candidate.name(), candidate.logicalTemplate(cfg), "context_canceled", time.Time{}, time.Time{}, nil)
 						continue
@@ -2445,6 +2472,10 @@ func executePlannedStartsTraced(
 			}
 			if startOpts.async {
 				results = enqueuePreparedStartWaveForCity(ctx, asyncPrepared, cityPath, sp, store, cfg, clk, rec, startupTimeout, wave, stdout, stderr, trace, startOpts.asyncFollowUp)
+				// Every enqueued start's goroutine now owns its claim.
+				for _, enqueued := range asyncPrepared {
+					delete(ownedClaims, enqueued.item.candidate.name())
+				}
 				if len(results) > 0 && asyncStartBatchNeedsFollowUp(batchCandidates, cfg) {
 					asyncFollowUpRequired = true
 				}
@@ -2459,6 +2490,9 @@ func executePlannedStartsTraced(
 					}, "")
 				}
 				if result.outcome == "start_enqueued" {
+					if startOpts.laneGuard != nil {
+						startOpts.laneGuard.enqueued(result.prepared.candidate.name())
+					}
 					logLifecycleOutcome(stderr, "start", wave, result.prepared.candidate.name(), result.prepared.candidate.logicalTemplate(cfg), result.outcome, result.started, result.finished, nil)
 					wakeCount++
 					continue

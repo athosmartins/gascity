@@ -1009,19 +1009,25 @@ func (cr *CityRuntime) tick(
 	var configChanged bool
 	if cr.offPathTickWork {
 		// ga-cteherb: the slow half of reload runs off the tick; this tick
-		// only commits a preparation that has already finished.
-		if prep := cr.takePreparedReload(); prep != nil {
-			configChanged = true
-			dirtyCleared = true
-			manualReload = prep.manual
-			phaseStart := time.Now()
-			manualReply = cr.commitPreparedReload(ctx, lastProviderName, cityRoot, trace, prep)
-			if trace != nil {
-				trace.RecordControllerOperation(TraceSiteConfigReload, TraceReasonRetained, TraceOutcomeComplete, "config_reload.commit", time.Since(phaseStart), nil)
+		// only commits a preparation that has already finished. The commit
+		// runs under the fast start lane's start lock, so no fast-lane start
+		// straddles the config swap.
+		if cr.preparedReloadPending() {
+			unlockFastLane := cr.fastStart.lockForReloadCommit()
+			if prep := cr.takePreparedReload(); prep != nil {
+				configChanged = true
+				dirtyCleared = true
+				manualReload = prep.manual
+				phaseStart := time.Now()
+				manualReply = cr.commitPreparedReload(ctx, lastProviderName, cityRoot, trace, prep)
+				if trace != nil {
+					trace.RecordControllerOperation(TraceSiteConfigReload, TraceReasonRetained, TraceOutcomeComplete, "config_reload.commit", time.Since(phaseStart), nil)
+				}
+				if manualReload != nil {
+					manualReloadCompleted = true
+				}
 			}
-			if manualReload != nil {
-				manualReloadCompleted = true
-			}
+			unlockFastLane()
 		}
 		cr.launchReloadPrepare(dirty, *lastProviderName, cityRoot)
 	} else {

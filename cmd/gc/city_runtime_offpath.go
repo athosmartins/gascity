@@ -15,9 +15,12 @@ package main
 //       reconciler goroutine, on the first tick after preparation finishes.
 //   (b) a fast start lane polls for never-started pending-create sessions
 //       and starts them through the same executePlannedStartsTraced path the
-//       tick uses, without waiting for the next full tick. A mutex shared
-//       with the tick's start execution plus a launched-since-tick-began
-//       filter keep the two lanes from starting the same session twice.
+//       tick uses, without waiting for the next full tick. Three things keep
+//       the two lanes from starting the same session twice: a mutex shared
+//       with the tick's start execution, a per-session in-flight claim that
+//       both lanes take before a start and hold until its outcome is known,
+//       and a filter that drops from the tick every session whose fast-lane
+//       start was enqueued (in-flight stamp written) after the tick began.
 //
 // Both are enabled by run() only (tests that drive tick() directly keep the
 // historical inline behavior) and can be turned off without a rebuild:
@@ -183,6 +186,13 @@ func (cr *CityRuntime) launchReloadPrepare(dirty *atomic.Bool, lastProviderName,
 	return true
 }
 
+// preparedReloadPending reports a finished preparation not yet committed.
+func (cr *CityRuntime) preparedReloadPending() bool {
+	cr.reloadPrepMu.Lock()
+	defer cr.reloadPrepMu.Unlock()
+	return cr.reloadPrepReady != nil
+}
+
 // takePreparedReload returns a finished preparation (and frees the
 // single-flight slot), or nil when none is ready.
 func (cr *CityRuntime) takePreparedReload() *preparedReload {
@@ -206,14 +216,61 @@ type fastStartLane struct {
 	// lane for its whole selection + execution.
 	startMu sync.Mutex
 
-	mu        sync.Mutex
+	mu sync.Mutex
+	// launched records when a fast-lane start was actually enqueued, i.e.
+	// after its in-flight stamp (last_woke_at) was written. Starts that
+	// were skipped or failed before that are never recorded.
 	launched  map[string]time.Time
 	tickBegan time.Time
 	desired   *DesiredStateResult
+	// claims holds every session either lane is starting right now, from
+	// just before its start is prepared until its outcome is committed
+	// (async) or the start is abandoned.
+	claims map[string]struct{}
 }
 
 func newFastStartLane() *fastStartLane {
-	return &fastStartLane{launched: make(map[string]time.Time)}
+	return &fastStartLane{launched: make(map[string]time.Time), claims: make(map[string]struct{})}
+}
+
+// claim takes the in-flight start claim for name. It fails when the other
+// lane (or an earlier start of this one) still owns the session's start.
+func (l *fastStartLane) claim(name string) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if _, held := l.claims[name]; held {
+		return false
+	}
+	l.claims[name] = struct{}{}
+	return true
+}
+
+func (l *fastStartLane) release(name string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	delete(l.claims, name)
+}
+
+func (l *fastStartLane) claimed(name string) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	_, held := l.claims[name]
+	return held
+}
+
+// lockForReloadCommit is taken by the tick around committing a prepared
+// reload: it waits for a fast-lane pass that is executing starts and drops
+// the published desired state (built from the pre-reload config) until the
+// committing tick republishes it. No fast-lane start straddles the swap.
+func (l *fastStartLane) lockForReloadCommit() func() {
+	if l == nil {
+		return func() {}
+	}
+	l.startMu.Lock()
+	l.mu.Lock()
+	l.desired = nil
+	l.mu.Unlock()
+	return l.startMu.Unlock
 }
 
 // markTickBegan records the start of a reconciler tick. Every snapshot the
@@ -269,12 +326,17 @@ func (l *fastStartLane) recordLaunched(names []string, at time.Time) {
 	}
 }
 
-// startLaneGuard serializes the tick's start execution with the fast lane
-// and drops candidates the fast lane launched after the tick's snapshots
-// were taken (the tick's view of those sessions is stale).
+// startLaneGuard coordinates a start execution with the other start lane:
+// enter serializes executions, filter drops candidates the caller's
+// snapshot is stale for, claim/release bracket each candidate's start
+// (released when the async start's outcome is committed, or at once when the
+// start is abandoned), and enqueued reports a start that really launched.
 type startLaneGuard interface {
 	enter() func()
 	filter(candidates []startCandidate, stderr io.Writer) []startCandidate
+	claim(name string) bool
+	release(name string)
+	enqueued(name string)
 }
 
 func withStartLaneGuard(guard startLaneGuard) startExecutionOption {
@@ -284,6 +346,25 @@ func withStartLaneGuard(guard startLaneGuard) startExecutionOption {
 }
 
 type tickStartLaneGuard struct{ lane *fastStartLane }
+
+func (g tickStartLaneGuard) claim(name string) bool { return g.lane.claim(name) }
+func (g tickStartLaneGuard) release(name string)    { g.lane.release(name) }
+func (g tickStartLaneGuard) enqueued(string)        {}
+
+// fastLaneStartGuard is the fast lane's side: the pass already holds
+// startMu, so enter and filter are no-ops; enqueued records the launch for
+// the tick-side filter only once the start really went out.
+type fastLaneStartGuard struct{ lane *fastStartLane }
+
+func (g fastLaneStartGuard) enter() func() { return func() {} }
+func (g fastLaneStartGuard) filter(candidates []startCandidate, _ io.Writer) []startCandidate {
+	return candidates
+}
+func (g fastLaneStartGuard) claim(name string) bool { return g.lane.claim(name) }
+func (g fastLaneStartGuard) release(name string)    { g.lane.release(name) }
+func (g fastLaneStartGuard) enqueued(name string) {
+	g.lane.recordLaunched([]string{name}, time.Now())
+}
 
 func (g tickStartLaneGuard) enter() func() {
 	g.lane.startMu.Lock()
@@ -380,6 +461,11 @@ func (cr *CityRuntime) fastStartLanePass(ctx context.Context) int {
 	if lane == nil || ctx.Err() != nil || cr.sessionDrains == nil {
 		return 0
 	}
+	// A prepared reload waiting for commit means the current cfg is about
+	// to be replaced: leave starts to the committing tick.
+	if cr.preparedReloadPending() {
+		return 0
+	}
 	cr.serviceStateMu.RLock()
 	cfg, sp := cr.cfg, cr.sp
 	cr.serviceStateMu.RUnlock()
@@ -396,8 +482,12 @@ func (cr *CityRuntime) fastStartLanePass(ctx context.Context) int {
 	}
 	clk := clock.Real{}
 	startupTimeout := cfg.Session.StartupTimeoutDuration()
-	snapshot := cr.loadSessionBeadSnapshot()
-	if snapshot == nil || len(fastStartLaneEligible(snapshot.Open(), cfg, clk, startupTimeout)) == 0 {
+	// Read the store directly, not through cr.loadSessionBeadSnapshot: that
+	// one registers pending creates as seen by a tick, which starts their
+	// never-started lease clock (ga-h2y6rsc). Only ticks may do that, or the
+	// lane would shorten the lease a create gets from the tick.
+	snapshot, err := loadSessionBeadSnapshot(store)
+	if err != nil || snapshot == nil || len(fastStartLaneEligible(snapshot.Open(), cfg, clk, startupTimeout)) == 0 {
 		return 0
 	}
 	desired := refreshDesiredStateWithSessionBeads(base, cr.cityName, cr.cityPath, cfg, sp, store, snapshot, cr.stderr)
@@ -408,10 +498,19 @@ func (cr *CityRuntime) fastStartLanePass(ctx context.Context) int {
 		return 0 // the tick is executing starts right now; it covers them or the next pass does
 	}
 	defer lane.startMu.Unlock()
+	// A reload committed (or became ready) while we refreshed: cfg and the
+	// desired state are pre-reload. Commit holds startMu, so once this
+	// check passes no commit can interleave with the execution below.
+	cr.serviceStateMu.RLock()
+	cfgNow := cr.cfg
+	cr.serviceStateMu.RUnlock()
+	if cfgNow != cfg || cr.preparedReloadPending() {
+		return 0
+	}
 	// Re-read after taking the lock: a tick start execution that just
 	// finished wrote last_woke_at / in-flight leases we must honor.
-	snapshot = cr.loadSessionBeadSnapshot()
-	if snapshot == nil {
+	snapshot, err = loadSessionBeadSnapshot(store)
+	if err != nil || snapshot == nil {
 		return 0
 	}
 	phSnap := loadProviderHealthSnapshot(cr.cityPath)
@@ -419,6 +518,9 @@ func (cr *CityRuntime) fastStartLanePass(ctx context.Context) int {
 	var names []string
 	for _, session := range fastStartLaneEligible(snapshot.Open(), cfg, clk, startupTimeout) {
 		name := strings.TrimSpace(session.Metadata["session_name"])
+		if lane.claimed(name) {
+			continue // the tick's async start of it is still in flight
+		}
 		tp, ok := desired.State[name]
 		if !ok {
 			continue
@@ -447,7 +549,8 @@ func (cr *CityRuntime) fastStartLanePass(ctx context.Context) int {
 		return 0
 	}
 	sort.Strings(names)
-	lane.recordLaunched(names, time.Now())
+	// Launches are recorded per session by fastLaneStartGuard.enqueued, only
+	// for starts that really went out (in-flight stamp written).
 	fmt.Fprintf(cr.stderr, "%s: fast start lane: starting %d pending-create session(s) ahead of the next tick: %s\n", cr.logPrefix, len(candidates), strings.Join(names, ", ")) //nolint:errcheck // best-effort stderr
 	return executePlannedStartsTraced(
 		ctx, candidates, cfg, desired.State, sp, store, cr.cityName, cr.cityPath,
@@ -456,6 +559,7 @@ func (cr *CityRuntime) fastStartLanePass(ctx context.Context) int {
 		withAsyncStartFollowUp(cr.requestAsyncStartFollowUpTick),
 		withAsyncStartLimiter(limiter),
 		withAsyncStartTracker(&cr.asyncStarts),
+		withStartLaneGuard(fastLaneStartGuard{lane: lane}),
 	)
 }
 
