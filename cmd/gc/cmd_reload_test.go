@@ -563,7 +563,9 @@ func TestSendReloadControlRequestNoChange(t *testing.T) {
 	applyFeatureFlags(cfg)
 	configRev := config.Revision(osFS{}, prov, cfg, dir)
 
-	var stdout, stderr bytes.Buffer
+	// syncBuffer: the off-path order dispatch, async starts and the tick all
+	// write these concurrently (ga-cteherb review 2).
+	var stdout, stderr syncBuffer
 	done := make(chan struct{})
 	go func() {
 		runController(dir, tomlPath, cfg, configRev, buildFn, nil, sp, nil, nil, nil, nil, events.Discard, nil, &stdout, &stderr)
@@ -762,7 +764,9 @@ func TestSendReloadControlRequestInvalidConfig(t *testing.T) {
 		t.Fatal(err)
 	}
 	applyFeatureFlags(cfg)
-	var stdout, stderr bytes.Buffer
+	// syncBuffer: the off-path order dispatch, async starts and the tick all
+	// write these concurrently (ga-cteherb review 2).
+	var stdout, stderr syncBuffer
 	allOrders, err := scanAllOrders(dir, cfg, &stderr, "gc reload test")
 	if err != nil {
 		t.Fatal(err)
@@ -772,6 +776,14 @@ func TestSendReloadControlRequestInvalidConfig(t *testing.T) {
 	}
 	configRev := config.Revision(osFS{}, prov, cfg, dir)
 
+	// Set before the controller starts: the config watcher goroutine reads
+	// debounceDelay on every fs event, so writing it later is a data race.
+	// The watcher must not pick up the bad toml before the manual reload.
+	oldDebounce := debounceDelay
+	debounceDelay = 30 * time.Second
+	t.Cleanup(func() {
+		debounceDelay = oldDebounce
+	})
 	done := make(chan struct{})
 	go func() {
 		runController(dir, tomlPath, cfg, configRev, buildFn, nil, sp, nil, nil, nil, nil, events.Discard, nil, &stdout, &stderr)
@@ -796,11 +808,6 @@ func TestSendReloadControlRequestInvalidConfig(t *testing.T) {
 		}
 	}
 
-	oldDebounce := debounceDelay
-	debounceDelay = 30 * time.Second
-	t.Cleanup(func() {
-		debounceDelay = oldDebounce
-	})
 	if err := os.WriteFile(tomlPath, []byte("[[[ bad toml"), 0o644); err != nil {
 		t.Fatal(err)
 	}

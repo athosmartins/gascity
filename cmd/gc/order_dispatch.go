@@ -278,6 +278,12 @@ type memoryOrderDispatcher struct {
 }
 
 type orderDispatchTrackingIndex struct {
+	// mu guards entries and errs. gateOpenWorkBounded abandons a gate
+	// goroutine on timeout/cancel and that goroutine keeps using the index
+	// while the next order's gate does too (ga-cteherb review 2, M5:
+	// "fatal error: concurrent map writes" killed the supervisor). The
+	// cached inner maps are never mutated after publication.
+	mu      sync.Mutex
 	entries map[string]map[string]orderTrackingSummary
 	errs    map[string]error
 }
@@ -447,6 +453,11 @@ func (m *memoryOrderDispatcher) dispatch(ctx context.Context, cityPath string, n
 	}
 
 	for offset := 0; offset < total; offset++ {
+		// Stop at once when cancelled: each further order would only spawn
+		// another gate goroutine that gateOpenWorkBounded abandons (M5).
+		if ctx.Err() != nil {
+			return
+		}
 		idx := (start + offset) % total
 		a := m.aa[idx]
 		// Skip orders targeting suspended rigs.
@@ -815,17 +826,13 @@ func (idx *orderDispatchTrackingIndex) lastRunForStore(store beads.Store, storeK
 
 func (idx *orderDispatchTrackingIndex) historyEntriesForStore(store beads.Store, storeKey string) (map[string]orderTrackingSummary, error) {
 	key := storeKey + "\x00history"
-	if err, ok := idx.errs[key]; ok {
-		return nil, err
-	}
-	if entries, ok := idx.entries[key]; ok {
-		return entries, nil
+	if entries, ok, err := idx.cached(key); ok {
+		return entries, err
 	}
 	items, err := listCanonicalRecentOrderTrackingHistoryBeads(store)
 	if err != nil {
 		wrapped := fmt.Errorf("listing order-tracking history: %w", err)
-		idx.errs[key] = wrapped
-		return nil, wrapped
+		return idx.store(key, nil, wrapped)
 	}
 	entries := make(map[string]orderTrackingSummary)
 	for _, item := range items {
@@ -839,22 +846,17 @@ func (idx *orderDispatchTrackingIndex) historyEntriesForStore(store beads.Store,
 		}
 		entries[scopedName] = summary
 	}
-	idx.entries[key] = entries
-	return entries, nil
+	return idx.store(key, entries, nil)
 }
 
 func (idx *orderDispatchTrackingIndex) entriesForStore(store beads.Store, storeKey string) (map[string]orderTrackingSummary, error) {
-	if err, ok := idx.errs[storeKey]; ok {
-		return nil, err
-	}
-	if entries, ok := idx.entries[storeKey]; ok {
-		return entries, nil
+	if entries, ok, err := idx.cached(storeKey); ok {
+		return entries, err
 	}
 	items, err := listCanonicalOpenOrderTrackingBeads(store)
 	if err != nil {
 		wrapped := fmt.Errorf("listing order-tracking beads: %w", err)
-		idx.errs[storeKey] = wrapped
-		return nil, wrapped
+		return idx.store(storeKey, nil, wrapped)
 	}
 	entries := make(map[string]orderTrackingSummary)
 	for _, item := range items {
@@ -868,7 +870,39 @@ func (idx *orderDispatchTrackingIndex) entriesForStore(store beads.Store, storeK
 		}
 		entries[scopedName] = summary
 	}
-	idx.entries[storeKey] = entries
+	return idx.store(storeKey, entries, nil)
+}
+
+// cached returns the memoized result for key. The store listing itself runs
+// outside the lock so an abandoned slow gate never blocks the next order's.
+func (idx *orderDispatchTrackingIndex) cached(key string) (map[string]orderTrackingSummary, bool, error) {
+	idx.mu.Lock()
+	defer idx.mu.Unlock()
+	if err, ok := idx.errs[key]; ok {
+		return nil, true, err
+	}
+	if entries, ok := idx.entries[key]; ok {
+		return entries, true, nil
+	}
+	return nil, false, nil
+}
+
+// store memoizes a listing result; the first writer wins so every caller
+// sees one consistent answer per key.
+func (idx *orderDispatchTrackingIndex) store(key string, entries map[string]orderTrackingSummary, err error) (map[string]orderTrackingSummary, error) {
+	idx.mu.Lock()
+	defer idx.mu.Unlock()
+	if prevErr, ok := idx.errs[key]; ok {
+		return nil, prevErr
+	}
+	if prev, ok := idx.entries[key]; ok {
+		return prev, nil
+	}
+	if err != nil {
+		idx.errs[key] = err
+		return nil, err
+	}
+	idx.entries[key] = entries
 	return entries, nil
 }
 

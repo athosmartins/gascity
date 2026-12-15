@@ -54,6 +54,20 @@ var fastStartLaneInterval = 15 * time.Second
 // snapshot would only produce a stale async start.
 const fastStartLaneMinLeaseRemaining = pendingCreateNeverStartedTimeout / 2
 
+// fastStartLaneRetryBackoff keeps the lane from re-attempting a session it
+// already tried to start (ga-cteherb review 2, L2): a create whose prepare
+// keeps failing would otherwise be retried every pass, each attempt writing
+// a new generation to the store. The tick still retries it on its own.
+var fastStartLaneRetryBackoff = 2 * time.Minute
+
+// fastStartLaneFSPressureHigh reports whether the tick would skip its body
+// for FS pressure right now (ga-cteherb review 2, M2). Read-only: the skip
+// counters belong to the tick goroutine.
+var fastStartLaneFSPressureHigh = func(stderr io.Writer) bool {
+	status, ok := currentFSPressureStatus(stderr)
+	return ok && status.High
+}
+
 // fastStartLaunchMemory bounds how long a fast-lane launch is remembered for
 // the tick-side duplicate filter.
 const fastStartLaunchMemory = 30 * time.Minute
@@ -227,10 +241,38 @@ type fastStartLane struct {
 	// just before its start is prepared until its outcome is committed
 	// (async) or the start is abandoned.
 	claims map[string]struct{}
+	// attempted records when the fast lane last took a start claim for a
+	// session, successful or not (L2 backoff).
+	attempted map[string]time.Time
 }
 
 func newFastStartLane() *fastStartLane {
-	return &fastStartLane{launched: make(map[string]time.Time), claims: make(map[string]struct{})}
+	return &fastStartLane{
+		launched:  make(map[string]time.Time),
+		claims:    make(map[string]struct{}),
+		attempted: make(map[string]time.Time),
+	}
+}
+
+// recordAttempt notes a fast-lane start attempt for the retry backoff.
+func (l *fastStartLane) recordAttempt(name string, at time.Time) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.attempted[name] = at
+}
+
+// recentlyAttempted reports whether the lane tried to start name within
+// fastStartLaneRetryBackoff of now, pruning expired entries.
+func (l *fastStartLane) recentlyAttempted(name string, now time.Time) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for n, at := range l.attempted {
+		if now.Sub(at) >= fastStartLaneRetryBackoff {
+			delete(l.attempted, n)
+		}
+	}
+	_, ok := l.attempted[name]
+	return ok
 }
 
 // claim takes the in-flight start claim for name. It fails when the other
@@ -360,8 +402,14 @@ func (g fastLaneStartGuard) enter() func() { return func() {} }
 func (g fastLaneStartGuard) filter(candidates []startCandidate, _ io.Writer) []startCandidate {
 	return candidates
 }
-func (g fastLaneStartGuard) claim(name string) bool { return g.lane.claim(name) }
-func (g fastLaneStartGuard) release(name string)    { g.lane.release(name) }
+func (g fastLaneStartGuard) claim(name string) bool {
+	if !g.lane.claim(name) {
+		return false
+	}
+	g.lane.recordAttempt(name, time.Now())
+	return true
+}
+func (g fastLaneStartGuard) release(name string) { g.lane.release(name) }
 func (g fastLaneStartGuard) enqueued(name string) {
 	g.lane.recordLaunched([]string{name}, time.Now())
 }
@@ -466,6 +514,10 @@ func (cr *CityRuntime) fastStartLanePass(ctx context.Context) int {
 	if cr.preparedReloadPending() {
 		return 0
 	}
+	// M2: skip whenever the tick would skip its starts or repair Dolt first.
+	if fastStartLaneFSPressureHigh(cr.stderr) || cr.managedDoltUnpublishedForLane() {
+		return 0
+	}
 	cr.serviceStateMu.RLock()
 	cfg, sp := cr.cfg, cr.sp
 	cr.serviceStateMu.RUnlock()
@@ -487,8 +539,8 @@ func (cr *CityRuntime) fastStartLanePass(ctx context.Context) int {
 	// never-started lease clock (ga-h2y6rsc). Only ticks may do that, or the
 	// lane would shorten the lease a create gets from the tick.
 	snapshot, err := loadSessionBeadSnapshot(store)
-	if err != nil || snapshot == nil || len(fastStartLaneEligible(snapshot.Open(), cfg, clk, startupTimeout)) == 0 {
-		return 0
+	if err != nil || snapshot == nil || !lane.anyActionable(fastStartLaneEligible(snapshot.Open(), cfg, clk, startupTimeout), cfg) {
+		return 0 // nothing the lane would start: skip the costly desired-state refresh
 	}
 	desired := refreshDesiredStateWithSessionBeads(base, cr.cityName, cr.cityPath, cfg, sp, store, snapshot, cr.stderr)
 	if ctx.Err() != nil {
@@ -521,9 +573,15 @@ func (cr *CityRuntime) fastStartLanePass(ctx context.Context) int {
 		if lane.claimed(name) {
 			continue // the tick's async start of it is still in flight
 		}
+		if lane.recentlyAttempted(name, time.Now()) {
+			continue // L2: the lane already tried it; the tick retries
+		}
 		tp, ok := desired.State[name]
 		if !ok {
 			continue
+		}
+		if isControlDispatcherTemplate(cfg, tp.TemplateName) || isControlDispatcherTemplate(cfg, session.Metadata["template"]) {
+			continue // M1: controlDispatcherTick reconciles these outside the lane claim
 		}
 		if agent := findAgentByTemplate(cfg, tp.TemplateName); agent != nil && agent.Suspended {
 			continue
@@ -561,6 +619,56 @@ func (cr *CityRuntime) fastStartLanePass(ctx context.Context) int {
 		withAsyncStartTracker(&cr.asyncStarts),
 		withStartLaneGuard(fastLaneStartGuard{lane: lane}),
 	)
+}
+
+// anyActionable reports whether some eligible session is not claimed, not
+// inside the L2 backoff and not a control-dispatcher session (M1).
+func (l *fastStartLane) anyActionable(eligible []beads.Bead, cfg *config.City) bool {
+	now := time.Now()
+	for _, session := range eligible {
+		name := strings.TrimSpace(session.Metadata["session_name"])
+		if l.claimed(name) || l.recentlyAttempted(name, now) || isControlDispatcherTemplate(cfg, session.Metadata["template"]) {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
+// isControlDispatcherTemplate reports whether template names a configured
+// control-dispatcher agent (city or rig scoped).
+func isControlDispatcherTemplate(cfg *config.City, template string) bool {
+	template = strings.TrimSpace(template)
+	if template == "" {
+		return false
+	}
+	if agent := findAgentByTemplate(cfg, template); agent != nil {
+		return agent.Name == config.ControlDispatcherAgentName
+	}
+	return template == config.ControlDispatcherAgentName
+}
+
+// managedDoltUnpublishedForLane mirrors the tick's managed-Dolt preflight
+// (ensureManagedDoltPublishedForRuntime) read-only: when the city owns a
+// managed Dolt that has no published port, the tick repairs it before any
+// start, so the lane leaves starts to the tick. It never runs the repair.
+func (cr *CityRuntime) managedDoltUnpublishedForLane() bool {
+	if !cityUsesBdStoreContract(cr.cityPath) {
+		return false
+	}
+	ownedFn := cr.managedDoltOwned
+	if ownedFn == nil {
+		ownedFn = managedDoltLifecycleOwned
+	}
+	owned, err := ownedFn(cr.cityPath)
+	if err != nil || !owned {
+		return false // same as the tick: preflight error or unmanaged → starts proceed
+	}
+	portFn := cr.managedDoltPort
+	if portFn == nil {
+		portFn = currentResolvableManagedDoltPort
+	}
+	return portFn(cr.cityPath) == ""
 }
 
 // startLaneGuardOption returns the tick-side guard option, or nil when the

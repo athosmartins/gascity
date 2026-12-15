@@ -267,6 +267,10 @@ func newFastLaneTestRuntime(t *testing.T, sp runtime.Provider, store beads.Store
 		rec:                 events.Discard,
 		stdout:              io.Discard,
 		stderr:              io.Discard,
+		// No managed Dolt in this fixture: the lane's Dolt preflight mirror
+		// (review 2, M2) would otherwise see a temp city as owning an
+		// unpublished managed Dolt and skip every pass.
+		managedDoltOwned: func(string) (bool, error) { return false, nil },
 	}
 	t.Cleanup(func() { cr.asyncStarts.wait(5 * time.Second) })
 	return cr
