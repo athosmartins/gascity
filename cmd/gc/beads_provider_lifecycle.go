@@ -1095,6 +1095,13 @@ func healthBeadsProvider(cityPath string) error {
 				if hold := readManagedDoltHold(cityPath); hold.Blocks() {
 					return fmt.Errorf("%w: %s; health check failed (%w); not recovering", errManagedDoltHeld, hold.Describe(), err)
 				}
+				// Called from a niced process (ga-j91tsls): a Dolt recovered here
+				// would inherit the nice and stay slow for good. Leave it to the
+				// nice-0 actors (controller tick, launchd guards). Also before the
+				// cooldown stamp, so the refusal spends nothing they will need.
+				if blocks, detail := managedDoltNiceBlocks(); blocks {
+					return fmt.Errorf("%w; health check failed (%w); not recovering", managedDoltNicedError(detail), err)
+				}
 				// Recover backoff: refuse a 2nd recover within
 				// providerRecoverCooldown of the prior one, keyed per
 				// city. This alone breaks the low-RSS restart-loop where
@@ -2154,6 +2161,18 @@ func runProviderOpWithEnv(script string, environ []string, args ...string) error
 	op := ""
 	if len(args) > 0 {
 		op = args[0]
+	}
+	// A recover stops the running managed Dolt and starts a new one as a child of
+	// this process, which inherits its nice (ga-j91tsls). Every route that
+	// recovers ends here, so this is the last line of defence behind the
+	// call-site checks in healthBeadsProvider and the bd retry. The refusal is
+	// an error, never exit 2 ("not needed" reads as success to the caller).
+	if op == "recover" {
+		if blocks, detail := managedDoltNiceBlocks(); blocks {
+			nicedErr := managedDoltNicedError(detail)
+			noteManagedDoltNiced(os.Stderr, nicedErr)
+			return nicedErr
+		}
 	}
 	ctx, cancel := providerLifecycleContext(context.Background(), providerOpTimeout(op))
 	defer cancel()

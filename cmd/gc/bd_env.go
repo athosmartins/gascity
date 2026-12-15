@@ -1185,7 +1185,13 @@ func bdCommandRunnerWithManagedRetryErr(cityPath string, envFn func(dir string) 
 		if !bdTransportRetryableError(cityPath, dir, env, err) {
 			return out, err
 		}
-		if bdTransportRecoverableError(cityPath, dir, env, err) {
+		// A niced caller (every agent session is born at nice 15) does not
+		// recover the managed Dolt (ga-j91tsls): the Dolt it started would
+		// inherit that nice, and lowering it back needs root. The controller
+		// tick and the launchd guards run at nice 0 and recover it; this call
+		// still gets its plain retry below. Checked before every gate, so the
+		// refusal spends neither the cooldown stamp nor the saturation read.
+		if bdTransportRecoverableError(cityPath, dir, env, err) && !managedDoltNiceRefusesRecovery() {
 			// ga-a1xsn: gate the fork itself, not just the destructive
 			// action inside it — see recoverManagedBDCommandAllowed.
 			// Check saturation-not-down FIRST (cheap, no side effects) so
