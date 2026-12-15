@@ -1,0 +1,469 @@
+package main
+
+// ga-cteherb: keep slow, non-start work off the reconciler tick's critical
+// path, and give pending-create sessions a fast start lane.
+//
+// Under load the patrol tick took ~444 s (median) instead of the configured
+// patrol_interval, and Go's ticker drops late ticks, so a session created
+// between ticks waited for the next full tick before its first start.
+//
+//   (a) order dispatch and the slow half of config reload (parse, bead
+//       lifecycle, formula resolution) run on their own single-flight
+//       goroutines. The tick launches them and keeps going; a tick that
+//       finds one still running skips the launch and logs it. Reload's fast
+//       half (swapping cfg/sp/trackers/dispatcher) still runs on the
+//       reconciler goroutine, on the first tick after preparation finishes.
+//   (b) a fast start lane polls for never-started pending-create sessions
+//       and starts them through the same executePlannedStartsTraced path the
+//       tick uses, without waiting for the next full tick. A mutex shared
+//       with the tick's start execution plus a launched-since-tick-began
+//       filter keep the two lanes from starting the same session twice.
+//
+// Both are enabled by run() only (tests that drive tick() directly keep the
+// historical inline behavior) and can be turned off without a rebuild:
+// GC_TICK_OFFPATH=0 disables (a), GC_FAST_START_LANE=0 disables (b).
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"maps"
+	"os"
+	"sort"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/gastownhall/gascity/internal/beads"
+	"github.com/gastownhall/gascity/internal/clock"
+	"github.com/gastownhall/gascity/internal/config"
+)
+
+// fastStartLaneInterval is how often the fast start lane looks for
+// never-started pending creates. An idle pass is one in-memory session
+// snapshot read.
+var fastStartLaneInterval = 15 * time.Second
+
+// fastStartLaneMinLeaseRemaining keeps the fast lane away from creates whose
+// never-started lease is close to expiring: those are the tick's to start or
+// roll back, and a fast-lane start racing a rollback decided on an older
+// snapshot would only produce a stale async start.
+const fastStartLaneMinLeaseRemaining = pendingCreateNeverStartedTimeout / 2
+
+// fastStartLaunchMemory bounds how long a fast-lane launch is remembered for
+// the tick-side duplicate filter.
+const fastStartLaunchMemory = 30 * time.Minute
+
+func tickOffPathEnabled() bool {
+	return strings.TrimSpace(os.Getenv("GC_TICK_OFFPATH")) != "0"
+}
+
+func fastStartLaneEnabled() bool {
+	return strings.TrimSpace(os.Getenv("GC_FAST_START_LANE")) != "0"
+}
+
+// ---------------------------------------------------------------------------
+// (a) order dispatch off the tick
+// ---------------------------------------------------------------------------
+
+// launchOrderDispatch starts dispatchOrders on its own goroutine unless a
+// previous off-path dispatch is still running (single-flight). It returns
+// whether a dispatch was launched.
+func (cr *CityRuntime) launchOrderDispatch(ctx context.Context, cityRoot string) bool {
+	if ctx.Err() != nil {
+		return false
+	}
+	if !cr.orderDispatchActive.CompareAndSwap(false, true) {
+		fmt.Fprintf(cr.stderr, "%s: order dispatch: previous off-path dispatch still running; skipping launch this tick\n", cr.logPrefix) //nolint:errcheck // best-effort stderr
+		return false
+	}
+	cr.orderDispatchWG.Add(1)
+	go func() {
+		defer cr.orderDispatchWG.Done()
+		defer cr.orderDispatchActive.Store(false)
+		started := time.Now()
+		cr.safeTick(func() {
+			cr.dispatchOrders(ctx, cityRoot)
+		}, "orders-offpath")
+		if elapsed := time.Since(started); elapsed >= 10*time.Second {
+			fmt.Fprintf(cr.stderr, "%s: order dispatch: off-path dispatch finished elapsed=%s\n", cr.logPrefix, elapsed.Round(time.Millisecond)) //nolint:errcheck // best-effort stderr
+		}
+	}()
+	return true
+}
+
+// waitForOffPathOrderDispatch waits up to timeout for an in-flight off-path
+// order dispatch. It returns false when the dispatch is still running.
+func (cr *CityRuntime) waitForOffPathOrderDispatch(timeout time.Duration) bool {
+	done := make(chan struct{})
+	go func() {
+		cr.orderDispatchWG.Wait()
+		close(done)
+	}()
+	if timeout <= 0 {
+		select {
+		case <-done:
+			return true
+		default:
+			return false
+		}
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-done:
+		return true
+	case <-timer.C:
+		return false
+	}
+}
+
+// ---------------------------------------------------------------------------
+// (a) config reload preparation off the tick
+// ---------------------------------------------------------------------------
+
+// launchReloadPrepare consumes the dirty flag and runs prepareReload on its
+// own goroutine. At most one preparation exists at a time: the slot stays
+// taken until the reconciler commits the prepared result.
+func (cr *CityRuntime) launchReloadPrepare(dirty *atomic.Bool, lastProviderName, cityRoot string) bool {
+	if dirty == nil || !dirty.Load() {
+		return false
+	}
+	if !cr.reloadPrepActive.CompareAndSwap(false, true) {
+		fmt.Fprintf(cr.stderr, "%s: config reload: previous preparation still in flight; tick continues on current config\n", cr.logPrefix) //nolint:errcheck // best-effort stderr
+		return false
+	}
+	if !dirty.Swap(false) {
+		cr.reloadPrepActive.Store(false)
+		return false
+	}
+	source := reloadSourceWatch
+	var manual *reloadRequest
+	cr.reloadMu.Lock()
+	if cr.activeReload != nil {
+		source = reloadSourceManual
+		manual = cr.activeReload
+	}
+	cr.reloadMu.Unlock()
+	configRev := cr.configRev
+	fmt.Fprintf(cr.stderr, "%s: config reload: preparing off the reconciler tick (source=%s)\n", cr.logPrefix, source) //nolint:errcheck // best-effort stderr
+	go func() {
+		started := time.Now()
+		var prep *preparedReload
+		panicked := cr.safeTick(func() {
+			prep = cr.prepareReload(cityRoot, lastProviderName, configRev, source)
+		}, "reload-prepare")
+		if panicked || prep == nil {
+			if manual == nil {
+				// Same as an inline reload that panicked: keep the change
+				// pending so the next tick retries it.
+				dirty.Store(true)
+				cr.reloadPrepActive.Store(false)
+				return
+			}
+			prep = &preparedReload{
+				source: source,
+				failed: &reloadControlReply{
+					Outcome: reloadOutcomeFailed,
+					Error:   "Reload failed because config reload preparation panicked before completion.",
+				},
+			}
+		}
+		prep.manual = manual
+		fmt.Fprintf(cr.stderr, "%s: config reload: preparation finished elapsed=%s; next tick applies it\n", cr.logPrefix, time.Since(started).Round(time.Millisecond)) //nolint:errcheck // best-effort stderr
+		cr.reloadPrepMu.Lock()
+		cr.reloadPrepReady = prep
+		cr.reloadPrepMu.Unlock()
+		select {
+		case cr.pokeCh <- struct{}{}:
+		default:
+		}
+	}()
+	return true
+}
+
+// takePreparedReload returns a finished preparation (and frees the
+// single-flight slot), or nil when none is ready.
+func (cr *CityRuntime) takePreparedReload() *preparedReload {
+	cr.reloadPrepMu.Lock()
+	defer cr.reloadPrepMu.Unlock()
+	prep := cr.reloadPrepReady
+	if prep != nil {
+		cr.reloadPrepReady = nil
+		cr.reloadPrepActive.Store(false)
+	}
+	return prep
+}
+
+// ---------------------------------------------------------------------------
+// (b) fast start lane
+// ---------------------------------------------------------------------------
+
+type fastStartLane struct {
+	// startMu is held by whichever lane is executing starts: the tick holds
+	// it around executePlannedStartsTraced (via startLaneGuard), the fast
+	// lane for its whole selection + execution.
+	startMu sync.Mutex
+
+	mu        sync.Mutex
+	launched  map[string]time.Time
+	tickBegan time.Time
+	desired   *DesiredStateResult
+}
+
+func newFastStartLane() *fastStartLane {
+	return &fastStartLane{launched: make(map[string]time.Time)}
+}
+
+// markTickBegan records the start of a reconciler tick. Every snapshot the
+// tick uses for start decisions is taken after this instant.
+func (l *fastStartLane) markTickBegan(now time.Time) {
+	if l == nil {
+		return
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.tickBegan = now
+	for name, at := range l.launched {
+		if now.Sub(at) > fastStartLaunchMemory {
+			delete(l.launched, name)
+		}
+	}
+}
+
+// publishDesired stores a private copy of the tick's refreshed desired
+// state so the fast lane can derive template params without rebuilding
+// demand.
+func (l *fastStartLane) publishDesired(result DesiredStateResult) {
+	if l == nil {
+		return
+	}
+	cp := result
+	cp.State = cloneDesiredState(result.State)
+	cp.BaseState = cloneDesiredState(result.BaseState)
+	cp.PoolScaleCheckPartialTemplates = maps.Clone(result.PoolScaleCheckPartialTemplates)
+	cp.NamedScaleCheckPartialTemplates = maps.Clone(result.NamedScaleCheckPartialTemplates)
+	l.mu.Lock()
+	l.desired = &cp
+	l.mu.Unlock()
+}
+
+func (l *fastStartLane) desiredSnapshot() (DesiredStateResult, bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.desired == nil {
+		return DesiredStateResult{}, false
+	}
+	cp := *l.desired
+	cp.State = cloneDesiredState(l.desired.State)
+	cp.BaseState = cloneDesiredState(l.desired.BaseState)
+	return cp, true
+}
+
+func (l *fastStartLane) recordLaunched(names []string, at time.Time) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for _, name := range names {
+		l.launched[name] = at
+	}
+}
+
+// startLaneGuard serializes the tick's start execution with the fast lane
+// and drops candidates the fast lane launched after the tick's snapshots
+// were taken (the tick's view of those sessions is stale).
+type startLaneGuard interface {
+	enter() func()
+	filter(candidates []startCandidate, stderr io.Writer) []startCandidate
+}
+
+func withStartLaneGuard(guard startLaneGuard) startExecutionOption {
+	return func(opts *startExecutionOptions) {
+		opts.laneGuard = guard
+	}
+}
+
+type tickStartLaneGuard struct{ lane *fastStartLane }
+
+func (g tickStartLaneGuard) enter() func() {
+	g.lane.startMu.Lock()
+	return g.lane.startMu.Unlock
+}
+
+func (g tickStartLaneGuard) filter(candidates []startCandidate, stderr io.Writer) []startCandidate {
+	g.lane.mu.Lock()
+	since := g.lane.tickBegan
+	launched := make(map[string]time.Time, len(g.lane.launched))
+	for name, at := range g.lane.launched {
+		launched[name] = at
+	}
+	g.lane.mu.Unlock()
+	if len(launched) == 0 {
+		return candidates
+	}
+	kept := candidates[:0:0]
+	for _, candidate := range candidates {
+		if at, ok := launched[candidate.name()]; ok && !at.Before(since) {
+			fmt.Fprintf(stderr, "session reconciler: skipping start of %s: fast start lane launched it at %s, after this tick's snapshot\n", candidate.name(), at.UTC().Format(time.RFC3339)) //nolint:errcheck // best-effort stderr
+			continue
+		}
+		kept = append(kept, candidate)
+	}
+	return kept
+}
+
+// fastStartLaneEligible returns the sessions the fast lane may start: open,
+// never-started pending creates (pending_create_claim=true, no last_woke_at)
+// in start-pending/creating state, not failed, not quarantined, and with at
+// least fastStartLaneMinLeaseRemaining of their never-started lease left.
+// Anything else — retries after a failed start, lease-expired creates,
+// restarts — stays with the full tick.
+func fastStartLaneEligible(sessions []beads.Bead, cfg *config.City, clk clock.Clock, startupTimeout time.Duration) []beads.Bead {
+	now := clk.Now()
+	var out []beads.Bead
+	for _, session := range sessions {
+		if !isNeverStartedPendingCreate(session) {
+			continue
+		}
+		if !pendingCreateQueuedOrCreatingState(session.Metadata["state"]) {
+			continue
+		}
+		if strings.TrimSpace(session.Metadata["session_name"]) == "" {
+			continue
+		}
+		if isFailedCreateSessionBead(session) || sessionIsQuarantined(session, clk) {
+			continue
+		}
+		if pendingCreateStartInFlight(session, clk, startupTimeout) {
+			continue
+		}
+		if !pendingCreateSessionStillLeased(session, cfg, clk) {
+			continue
+		}
+		// Same lease anchor as pendingCreateNeverStartedLeaseExpired.
+		anchor := session.CreatedAt
+		if started, ok := parseRFC3339Metadata(session.Metadata["pending_create_started_at"]); ok {
+			anchor = started
+		}
+		if seen, ok := pendingCreateFirstSeenAt(session); ok && seen.After(anchor) {
+			anchor = seen
+		}
+		if anchor.IsZero() || anchor.Add(pendingCreateNeverStartedTimeout).Sub(now) < fastStartLaneMinLeaseRemaining {
+			continue
+		}
+		out = append(out, session)
+	}
+	return out
+}
+
+// runFastStartLane polls for never-started pending creates until ctx ends.
+func (cr *CityRuntime) runFastStartLane(ctx context.Context) {
+	ticker := time.NewTicker(fastStartLaneInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+		cr.safeTick(func() {
+			cr.fastStartLanePass(ctx)
+		}, "fast-start-lane")
+	}
+}
+
+// fastStartLanePass starts eligible pending creates through the tick's own
+// start path (executePlannedStartsTraced, async, sharing the runtime's
+// async limiter and tracker). Returns the number of starts enqueued.
+func (cr *CityRuntime) fastStartLanePass(ctx context.Context) int {
+	lane := cr.fastStart
+	if lane == nil || ctx.Err() != nil || cr.sessionDrains == nil {
+		return 0
+	}
+	cr.serviceStateMu.RLock()
+	cfg, sp := cr.cfg, cr.sp
+	cr.serviceStateMu.RUnlock()
+	if cfg == nil || sp == nil || citySuspended(cfg) {
+		return 0
+	}
+	store := cr.cityBeadStore()
+	if store == nil {
+		return 0
+	}
+	base, ok := lane.desiredSnapshot()
+	if !ok {
+		return 0 // no tick has published desired state yet
+	}
+	clk := clock.Real{}
+	startupTimeout := cfg.Session.StartupTimeoutDuration()
+	snapshot := cr.loadSessionBeadSnapshot()
+	if snapshot == nil || len(fastStartLaneEligible(snapshot.Open(), cfg, clk, startupTimeout)) == 0 {
+		return 0
+	}
+	desired := refreshDesiredStateWithSessionBeads(base, cr.cityName, cr.cityPath, cfg, sp, store, snapshot, cr.stderr)
+	if ctx.Err() != nil {
+		return 0
+	}
+	if !lane.startMu.TryLock() {
+		return 0 // the tick is executing starts right now; it covers them or the next pass does
+	}
+	defer lane.startMu.Unlock()
+	// Re-read after taking the lock: a tick start execution that just
+	// finished wrote last_woke_at / in-flight leases we must honor.
+	snapshot = cr.loadSessionBeadSnapshot()
+	if snapshot == nil {
+		return 0
+	}
+	phSnap := loadProviderHealthSnapshot(cr.cityPath)
+	var candidates []startCandidate
+	var names []string
+	for _, session := range fastStartLaneEligible(snapshot.Open(), cfg, clk, startupTimeout) {
+		name := strings.TrimSpace(session.Metadata["session_name"])
+		tp, ok := desired.State[name]
+		if !ok {
+			continue
+		}
+		if agent := findAgentByTemplate(cfg, tp.TemplateName); agent != nil && agent.Suspended {
+			continue
+		}
+		if tp.ResolvedProvider != nil {
+			if healthy, present := phSnap.check(tp.ResolvedProvider.Name); present && !healthy {
+				continue
+			}
+		}
+		if running, _ := observeRuntimeProviderLiveness(sp, name, tp.Hints.ProcessNames); running || sessionLivenessUncertain(sp) {
+			continue // a runtime (or an unknown) exists: the tick owns it
+		}
+		bead := session
+		bead.Metadata = maps.Clone(session.Metadata)
+		candidates = append(candidates, startCandidate{session: &bead, tp: tp, order: len(candidates)})
+		names = append(names, name)
+	}
+	if len(candidates) == 0 {
+		return 0
+	}
+	limiter := cr.asyncStartLimiter
+	if limiter == nil {
+		return 0
+	}
+	sort.Strings(names)
+	lane.recordLaunched(names, time.Now())
+	fmt.Fprintf(cr.stderr, "%s: fast start lane: starting %d pending-create session(s) ahead of the next tick: %s\n", cr.logPrefix, len(candidates), strings.Join(names, ", ")) //nolint:errcheck // best-effort stderr
+	return executePlannedStartsTraced(
+		ctx, candidates, cfg, desired.State, sp, store, cr.cityName, cr.cityPath,
+		clk, cr.rec, startupTimeout, cr.stdout, cr.stderr, nil,
+		withAsyncStartExecution(),
+		withAsyncStartFollowUp(cr.requestAsyncStartFollowUpTick),
+		withAsyncStartLimiter(limiter),
+		withAsyncStartTracker(&cr.asyncStarts),
+	)
+}
+
+// startLaneGuardOption returns the tick-side guard option, or nil when the
+// fast start lane is disabled.
+func (cr *CityRuntime) startLaneGuardOption() startExecutionOption {
+	if cr.fastStart == nil {
+		return nil
+	}
+	return withStartLaneGuard(tickStartLaneGuard{lane: cr.fastStart})
+}

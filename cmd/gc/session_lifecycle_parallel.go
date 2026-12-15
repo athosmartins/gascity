@@ -290,6 +290,9 @@ type startExecutionOptions struct {
 	asyncStopTracker *asyncStartTracker
 	maxSessionAgeTr  maxSessionAgeTracker
 	workDirResolver  taskWorkDirResolver
+	// laneGuard (ga-cteherb) serializes this start execution with the
+	// fast start lane and drops candidates that lane already launched.
+	laneGuard startLaneGuard
 }
 
 type startExecutionOption func(*startExecutionOptions)
@@ -2252,6 +2255,14 @@ func executePlannedStartsTraced(
 	for _, apply := range options {
 		if apply != nil {
 			apply(&startOpts)
+		}
+	}
+	if startOpts.laneGuard != nil {
+		release := startOpts.laneGuard.enter()
+		defer release()
+		candidates = startOpts.laneGuard.filter(candidates, stderr)
+		if len(candidates) == 0 {
+			return 0
 		}
 	}
 	cbCfg, cbEnabled := sessionCircuitBreakerConfigFromCity(cfg)

@@ -84,6 +84,21 @@ type CityRuntime struct {
 
 	orderSweepWatchdogLast time.Time
 
+	// ga-cteherb: off-critical-path tick work. offPathTickWork is enabled by
+	// run() for the patrol loop; tests that drive tick() directly keep the
+	// historical inline behavior. orderMu serializes every reader/writer of
+	// the order-dispatcher state above (od, orderSet, orderSetSignature,
+	// orderRescanLast, orderSweepWatchdogLast, retiredOrderDispatchers)
+	// between the reconciler goroutine and the off-path dispatch goroutine.
+	offPathTickWork     bool
+	orderMu             sync.Mutex
+	orderDispatchActive atomic.Bool
+	orderDispatchWG     sync.WaitGroup
+	reloadPrepActive    atomic.Bool
+	reloadPrepMu        sync.Mutex
+	reloadPrepReady     *preparedReload
+	fastStart           *fastStartLane
+
 	rec events.Recorder
 	cs  *controllerState // nil when controller-managed bead stores are unavailable
 	svc *workspacesvc.Manager
@@ -616,6 +631,20 @@ func (cr *CityRuntime) run(ctx context.Context) {
 	if ctx.Err() != nil {
 		return
 	}
+	// ga-cteherb: from here on (the patrol loop) order dispatch and reload
+	// preparation run off the reconciler tick, and pending creates get a
+	// fast start lane. Startup above stays inline.
+	if tickOffPathEnabled() {
+		cr.offPathTickWork = true
+		fmt.Fprintf(cr.stderr, "%s: tick off-path work enabled: order dispatch and config reload preparation run off the reconciler tick (GC_TICK_OFFPATH=0 disables)\n", cr.logPrefix) //nolint:errcheck // best-effort stderr
+	}
+	// The lane needs the controller-managed store (cr.cs): the standalone
+	// store fields are rewritten by reload on the tick goroutine.
+	if fastStartLaneEnabled() && cr.sessionDrains != nil && cr.cs != nil && cr.cityBeadStore() != nil {
+		cr.fastStart = newFastStartLane()
+		go cr.runFastStartLane(ctx)
+		fmt.Fprintf(cr.stderr, "%s: fast start lane enabled every %s (GC_FAST_START_LANE=0 disables)\n", cr.logPrefix, fastStartLaneInterval) //nolint:errcheck // best-effort stderr
+	}
 	// Track pool instance liveness for death detection.
 	var prevPoolRunning map[string]bool
 	runTick := func(trigger string) {
@@ -895,6 +924,7 @@ func (cr *CityRuntime) tick(
 	if ctx.Err() != nil {
 		return
 	}
+	cr.fastStart.markTickBegan(time.Now())
 	traceTrigger := trigger
 	traceDetail := "controller_tick"
 	cr.reloadMu.Lock()
@@ -976,19 +1006,39 @@ func (cr *CityRuntime) tick(
 		cr.sendReloadReply(manualReload.doneCh, reply)
 		cr.clearActiveReloadIf(manualReload)
 	}()
-	configChanged := dirty.Swap(false)
-	if configChanged {
-		dirtyCleared = true
-		source := reloadSourceWatch
-		cr.reloadMu.Lock()
-		if cr.activeReload != nil {
-			source = reloadSourceManual
-			manualReload = cr.activeReload
+	var configChanged bool
+	if cr.offPathTickWork {
+		// ga-cteherb: the slow half of reload runs off the tick; this tick
+		// only commits a preparation that has already finished.
+		if prep := cr.takePreparedReload(); prep != nil {
+			configChanged = true
+			dirtyCleared = true
+			manualReload = prep.manual
+			phaseStart := time.Now()
+			manualReply = cr.commitPreparedReload(ctx, lastProviderName, cityRoot, trace, prep)
+			if trace != nil {
+				trace.RecordControllerOperation(TraceSiteConfigReload, TraceReasonRetained, TraceOutcomeComplete, "config_reload.commit", time.Since(phaseStart), nil)
+			}
+			if manualReload != nil {
+				manualReloadCompleted = true
+			}
 		}
-		cr.reloadMu.Unlock()
-		manualReply = cr.reloadConfigTraced(ctx, lastProviderName, cityRoot, trace, source)
-		if manualReload != nil {
-			manualReloadCompleted = true
+		cr.launchReloadPrepare(dirty, *lastProviderName, cityRoot)
+	} else {
+		configChanged = dirty.Swap(false)
+		if configChanged {
+			dirtyCleared = true
+			source := reloadSourceWatch
+			cr.reloadMu.Lock()
+			if cr.activeReload != nil {
+				source = reloadSourceManual
+				manualReload = cr.activeReload
+			}
+			cr.reloadMu.Unlock()
+			manualReply = cr.reloadConfigTraced(ctx, lastProviderName, cityRoot, trace, source)
+			if manualReload != nil {
+				manualReloadCompleted = true
+			}
 		}
 	}
 	if ctx.Err() != nil {
@@ -1023,8 +1073,15 @@ func (cr *CityRuntime) tick(
 	// but after the pressure gate and managed-Dolt preflight so skipped or
 	// endpoint-repair ticks do not add tracking writes first.
 	phaseStart = time.Now()
-	cr.dispatchOrders(ctx, cityRoot)
-	recordPhase(TraceSiteOrderDispatch, "dispatch_orders", phaseStart, nil)
+	if cr.offPathTickWork {
+		// ga-cteherb: dispatch on its own single-flight goroutine; the
+		// tick does not wait for it.
+		launched := cr.launchOrderDispatch(ctx, cityRoot)
+		recordPhase(TraceSiteOrderDispatch, "dispatch_orders.launch", phaseStart, map[string]any{"launched": launched})
+	} else {
+		cr.dispatchOrders(ctx, cityRoot)
+		recordPhase(TraceSiteOrderDispatch, "dispatch_orders", phaseStart, nil)
+	}
 	if ctx.Err() != nil {
 		return
 	}
@@ -1149,6 +1206,7 @@ func (cr *CityRuntime) tick(
 		cr.stderr,
 	)
 	recordPhase(TraceSiteDesiredStateBuild, "refresh_desired_state.after_sync", phaseStart, traceDesiredStateFields(result))
+	cr.fastStart.publishDesired(result)
 
 	if manualReload != nil && manualReload.soft && manualReloadCompleted &&
 		(manualReply.Outcome == reloadOutcomeApplied || manualReply.Outcome == reloadOutcomeNoChange) {
@@ -1230,6 +1288,8 @@ func (cr *CityRuntime) dispatchOrders(ctx context.Context, cityRoot string) {
 	if ctx.Err() != nil {
 		return
 	}
+	cr.orderMu.Lock()
+	defer cr.orderMu.Unlock()
 	now := time.Now()
 	cr.rescanOrderDispatcherIfDue(ctx, cityRoot, now)
 	cr.runOrderTrackingSweepWatchdog(now)
@@ -1517,9 +1577,51 @@ func (cr *CityRuntime) reloadConfigTraced(
 	trace *sessionReconcilerTraceCycle,
 	source reloadSource,
 ) reloadControlReply {
-	var warnings []string
+	prep := cr.prepareReload(cityRoot, *lastProviderName, cr.configRev, source)
+	return cr.commitPreparedReload(ctx, lastProviderName, cityRoot, trace, prep)
+}
+
+// preparedReload is the result of the slow, side-state-free half of a
+// config reload (ga-cteherb): parsing city.toml and packs, the bead-store
+// lifecycle (bd/Dolt init per rig), formula resolution and legacy script
+// pruning. None of that touches CityRuntime fields, so it can run on its
+// own goroutine while the reconciler tick keeps going. The fast half —
+// swapping cfg/sp/trackers/order dispatcher — runs in commitPreparedReload
+// on the reconciler goroutine, exactly as before.
+type preparedReload struct {
+	source reloadSource
+	// manual is the accepted `gc reload` request this preparation answers,
+	// captured when the preparation was launched. Nil for watch reloads.
+	manual *reloadRequest
+
+	warnings []string
+
+	// failed is set when preparation already decided the outcome
+	// (parse/validation/lifecycle failure). recordFailure emits the same
+	// trace + telemetry the inline path emitted, on the commit tick.
+	failed        *reloadControlReply
+	recordFailure func(ctx context.Context, trace *sessionReconcilerTraceCycle)
+
+	result *reloadResult
+	// sameRevision means the parsed revision equals the running one: only
+	// the order rescan / store-metadata refresh path applies at commit.
+	sameRevision bool
+
+	nextCfg             *config.City
+	nextSp              runtime.Provider
+	nextDops            drainOps
+	providerChanged     bool
+	pendingProviderName string
+}
+
+// prepareReload runs the slow half of a config reload. It must not read or
+// write mutable CityRuntime state other than immutable identity fields
+// (cityName, cityPath, tomlPath, configName, stderr) and the values passed
+// in, so it is safe to run off the reconciler goroutine.
+func (cr *CityRuntime) prepareReload(cityRoot, lastProviderName, configRev string, source reloadSource) *preparedReload {
+	prep := &preparedReload{source: source}
 	appendWarning := func(message string) {
-		warnings = append(warnings, message)
+		prep.warnings = append(prep.warnings, message)
 		fmt.Fprintf(cr.stderr, "%s: warning: %s\n", cr.logPrefix, message) //nolint:errcheck // best-effort stderr
 	}
 
@@ -1539,20 +1641,143 @@ func (cr *CityRuntime) reloadConfigTraced(
 			}
 		}
 		fmt.Fprintf(cr.stderr, "%s: config reload: %v (keeping old config)\n", cr.logPrefix, err) //nolint:errcheck // best-effort stderr
-		telemetry.RecordConfigReload(ctx, "", string(source), string(reloadOutcomeFailed), len(warnings), err)
-		if trace != nil {
-			trace.RecordConfigReload("", "", TraceOutcomeFailed, source, nil, nil, false, warnings, err)
+		warnings := prep.warnings
+		prep.recordFailure = func(ctx context.Context, trace *sessionReconcilerTraceCycle) {
+			telemetry.RecordConfigReload(ctx, "", string(source), string(reloadOutcomeFailed), len(warnings), err)
+			if trace != nil {
+				trace.RecordConfigReload("", "", TraceOutcomeFailed, source, nil, nil, false, warnings, err)
+			}
 		}
-		return reloadControlReply{
+		prep.failed = &reloadControlReply{
 			Outcome:  reloadOutcomeFailed,
 			Error:    err.Error(),
 			Warnings: warnings,
 		}
+		return prep
 	}
 	for _, warning := range result.Warnings {
 		appendWarning(warning)
 	}
-	if cr.configRev != "" && result.Revision == cr.configRev {
+	prep.result = result
+	if configRev != "" && result.Revision == configRev {
+		prep.sameRevision = true
+		return prep
+	}
+
+	nextCfg := result.Cfg
+	applyRuntimeCityIdentity(nextCfg, cr.cityName)
+	prep.nextCfg = nextCfg
+	prep.pendingProviderName = lastProviderName
+
+	// Detect session provider change.
+	newProviderName := nextCfg.Session.Provider
+	if v := os.Getenv("GC_SESSION"); v != "" {
+		newProviderName = v
+	}
+	if newProviderName != lastProviderName {
+		newSp, spErr := newSessionProviderByName(newProviderName, nextCfg.Session, cr.cityName, cr.cityPath)
+		if spErr != nil {
+			appendWarning(fmt.Sprintf("new session provider %q: %v (keeping old provider)", newProviderName, spErr))
+		} else {
+			prep.providerChanged = true
+			prep.nextSp = newSp
+			prep.nextDops = newDrainOps(newSp)
+			prep.pendingProviderName = newProviderName
+		}
+	}
+
+	if err := config.ValidateRigs(nextCfg.Rigs, config.EffectiveHQPrefix(nextCfg)); err != nil {
+		appendWarning(fmt.Sprintf("config reload: %v", err))
+	}
+	resolveRigPaths(cityRoot, nextCfg.Rigs)
+	var lifecycleErr error
+	for attempt := 1; attempt <= cityRuntimeReloadLifecycleRetryLimit; attempt++ {
+		lifecycleErr = cityRuntimeStartBeadsLifecycle(cityRoot, cr.cityName, nextCfg, cr.stderr)
+		if lifecycleErr == nil {
+			break
+		}
+		if attempt == cityRuntimeReloadLifecycleRetryLimit || !isRetryableManagedDoltLifecycleError(lifecycleErr) {
+			break
+		}
+		appendWarning(fmt.Sprintf("config reload: transient bead lifecycle failure: %v; retrying", lifecycleErr))
+		if cityRuntimeReloadLifecycleRetryDelay > 0 {
+			time.Sleep(cityRuntimeReloadLifecycleRetryDelay)
+		}
+	}
+	if lifecycleErr != nil {
+		err := fmt.Errorf("config reload: %w", lifecycleErr)
+		fmt.Fprintf(cr.stderr, "%s: %v (keeping old config)\n", cr.logPrefix, err) //nolint:errcheck // best-effort stderr
+		warnings := prep.warnings
+		revision := result.Revision
+		prep.recordFailure = func(ctx context.Context, trace *sessionReconcilerTraceCycle) {
+			telemetry.RecordConfigReload(ctx, "", string(source), string(reloadOutcomeFailed), len(warnings), err)
+			if trace != nil {
+				trace.RecordConfigReload(configRev, revision, TraceOutcomeFailed, source, nil, nil, false, warnings, err)
+			}
+		}
+		prep.failed = &reloadControlReply{
+			Outcome:  reloadOutcomeFailed,
+			Error:    err.Error(),
+			Warnings: warnings,
+		}
+		return prep
+	}
+	if len(nextCfg.FormulaLayers.City) > 0 {
+		if err := ResolveFormulas(cityRoot, nextCfg.FormulaLayers.City); err != nil {
+			appendWarning(fmt.Sprintf("config reload: city formulas: %v", err))
+		}
+	}
+	for _, r := range nextCfg.Rigs {
+		layers, ok := nextCfg.FormulaLayers.Rigs[r.Name]
+		if !ok || len(layers) == 0 {
+			layers = nextCfg.FormulaLayers.City
+		}
+		if len(layers) > 0 {
+			if err := ResolveFormulas(r.Path, layers); err != nil {
+				appendWarning(fmt.Sprintf("config reload: rig %q formulas: %v", r.Name, err))
+			}
+		}
+	}
+
+	// Prune legacy top-level scripts/ symlinks from older runtime shims.
+	pruneLegacyConfiguredScripts(cityRoot, nextCfg, func(scope string, err error) {
+		appendWarning(fmt.Sprintf("config reload: pruning legacy %s scripts: %v", scope, err))
+	})
+	return prep
+}
+
+// commitPreparedReload applies a prepared reload on the reconciler
+// goroutine. It holds orderMu for its whole body so an off-path order
+// dispatch (ga-cteherb) never observes a half-swapped cfg / dispatcher.
+func (cr *CityRuntime) commitPreparedReload(
+	ctx context.Context,
+	lastProviderName *string,
+	cityRoot string,
+	trace *sessionReconcilerTraceCycle,
+	prep *preparedReload,
+) reloadControlReply {
+	if !cr.orderMu.TryLock() {
+		waitStart := time.Now()
+		fmt.Fprintf(cr.stderr, "%s: config reload: waiting for in-flight order dispatch before applying\n", cr.logPrefix) //nolint:errcheck // best-effort stderr
+		cr.orderMu.Lock()
+		fmt.Fprintf(cr.stderr, "%s: config reload: order dispatch finished after %s; applying\n", cr.logPrefix, time.Since(waitStart).Round(time.Millisecond)) //nolint:errcheck // best-effort stderr
+	}
+	defer cr.orderMu.Unlock()
+
+	source := prep.source
+	warnings := prep.warnings
+	appendWarning := func(message string) {
+		warnings = append(warnings, message)
+		fmt.Fprintf(cr.stderr, "%s: warning: %s\n", cr.logPrefix, message) //nolint:errcheck // best-effort stderr
+	}
+	if prep.failed != nil {
+		if prep.recordFailure != nil {
+			prep.recordFailure(ctx, trace)
+		}
+		return *prep.failed
+	}
+	result := prep.result
+	if prep.sameRevision {
 		ordersChanged, orderSummary, orderErr := cr.rescanOrderDispatcher(ctx, cityRoot, result.Cfg, "gc reload: order scan", time.Now())
 		if orderErr != nil {
 			err := fmt.Errorf("order reload: %w", orderErr)
@@ -1615,82 +1840,15 @@ func (cr *CityRuntime) reloadConfigTraced(
 	oldAgentCount := len(cr.cfg.Agents)
 	oldRigCount := len(cr.cfg.Rigs)
 	oldRevision := cr.configRev
-	nextCfg := result.Cfg
-	applyRuntimeCityIdentity(nextCfg, cr.cityName)
+	nextCfg := prep.nextCfg
 	nextSp := cr.sp
 	nextDops := cr.dops
-	providerChanged := false
-
-	// Detect session provider change.
-	newProviderName := nextCfg.Session.Provider
-	pendingProviderName := *lastProviderName
-	if v := os.Getenv("GC_SESSION"); v != "" {
-		newProviderName = v
+	providerChanged := prep.providerChanged
+	pendingProviderName := prep.pendingProviderName
+	if providerChanged {
+		nextSp = prep.nextSp
+		nextDops = prep.nextDops
 	}
-	if newProviderName != *lastProviderName {
-		newSp, spErr := newSessionProviderByName(newProviderName, nextCfg.Session, cr.cityName, cr.cityPath)
-		if spErr != nil {
-			appendWarning(fmt.Sprintf("new session provider %q: %v (keeping old provider)", newProviderName, spErr))
-		} else {
-			providerChanged = true
-			nextSp = newSp
-			nextDops = newDrainOps(nextSp)
-			pendingProviderName = newProviderName
-		}
-	}
-
-	if err := config.ValidateRigs(nextCfg.Rigs, config.EffectiveHQPrefix(nextCfg)); err != nil {
-		appendWarning(fmt.Sprintf("config reload: %v", err))
-	}
-	resolveRigPaths(cityRoot, nextCfg.Rigs)
-	var lifecycleErr error
-	for attempt := 1; attempt <= cityRuntimeReloadLifecycleRetryLimit; attempt++ {
-		lifecycleErr = cityRuntimeStartBeadsLifecycle(cityRoot, cr.cityName, nextCfg, cr.stderr)
-		if lifecycleErr == nil {
-			break
-		}
-		if attempt == cityRuntimeReloadLifecycleRetryLimit || !isRetryableManagedDoltLifecycleError(lifecycleErr) {
-			break
-		}
-		appendWarning(fmt.Sprintf("config reload: transient bead lifecycle failure: %v; retrying", lifecycleErr))
-		if cityRuntimeReloadLifecycleRetryDelay > 0 {
-			time.Sleep(cityRuntimeReloadLifecycleRetryDelay)
-		}
-	}
-	if lifecycleErr != nil {
-		err := fmt.Errorf("config reload: %w", lifecycleErr)
-		fmt.Fprintf(cr.stderr, "%s: %v (keeping old config)\n", cr.logPrefix, err) //nolint:errcheck // best-effort stderr
-		telemetry.RecordConfigReload(ctx, "", string(source), string(reloadOutcomeFailed), len(warnings), err)
-		if trace != nil {
-			trace.RecordConfigReload(oldRevision, result.Revision, TraceOutcomeFailed, source, nil, nil, false, warnings, err)
-		}
-		return reloadControlReply{
-			Outcome:  reloadOutcomeFailed,
-			Error:    err.Error(),
-			Warnings: warnings,
-		}
-	}
-	if len(nextCfg.FormulaLayers.City) > 0 {
-		if err := ResolveFormulas(cityRoot, nextCfg.FormulaLayers.City); err != nil {
-			appendWarning(fmt.Sprintf("config reload: city formulas: %v", err))
-		}
-	}
-	for _, r := range nextCfg.Rigs {
-		layers, ok := nextCfg.FormulaLayers.Rigs[r.Name]
-		if !ok || len(layers) == 0 {
-			layers = nextCfg.FormulaLayers.City
-		}
-		if len(layers) > 0 {
-			if err := ResolveFormulas(r.Path, layers); err != nil {
-				appendWarning(fmt.Sprintf("config reload: rig %q formulas: %v", r.Name, err))
-			}
-		}
-	}
-
-	// Prune legacy top-level scripts/ symlinks from older runtime shims.
-	pruneLegacyConfiguredScripts(cityRoot, nextCfg, func(scope string, err error) {
-		appendWarning(fmt.Sprintf("config reload: pruning legacy %s scripts: %v", scope, err))
-	})
 
 	if providerChanged {
 		running, lErr := cr.sp.ListRunning("")
@@ -1752,15 +1910,16 @@ func (cr *CityRuntime) reloadConfigTraced(
 	}
 
 	cr.it = buildIdleTracker(nextCfg, cr.cityName, cr.cityPath, nextSp)
-	cr.mat = buildMaxSessionAgeTracker(nextCfg, cr.cityName, nextSp)
+	nextMat := buildMaxSessionAgeTracker(nextCfg, cr.cityName, nextSp)
 
 	cr.wg = newWispGCForConfig(nextCfg)
 
 	// Drain the outgoing dispatcher before replacing it so in-flight
 	// dispatchOne goroutines persist their tracking-bead outcomes against
-	// the store they were scheduled against. Reload runs on the same
-	// goroutine as tick, so no concurrent dispatch can create a new
-	// in-flight signal on this dispatcher while drain observes it. The
+	// the store they were scheduled against. Reload commit runs on the
+	// tick goroutine while holding orderMu, so no concurrent (inline or
+	// off-path, ga-cteherb) dispatch can create a new in-flight signal on
+	// this dispatcher while drain observes it. The
 	// reload budget is capped at reloadOrderDrainTimeout so a wedged exec
 	// order cannot stall the tick loop; timed-out dispatchers are retained
 	// and drained again during shutdown.
@@ -1785,6 +1944,7 @@ func (cr *CityRuntime) reloadConfigTraced(
 	cr.cfg = nextCfg
 	cr.sp = nextSp
 	cr.dops = nextDops
+	cr.mat = nextMat
 	cr.serviceStateMu.Unlock()
 	cr.demandSnapshot = nil
 
@@ -2172,6 +2332,7 @@ func (cr *CityRuntime) beadReconcileTick(ctx context.Context, result DesiredStat
 		withAsyncStartTracker(&cr.asyncStarts),
 		withAsyncDrainAckStopTracker(&cr.asyncStops),
 		withMaxSessionAgeTracker(cr.mat),
+		cr.startLaneGuardOption(),
 	)
 	recordPhase(TraceSiteControllerTickPhase, "bead_reconcile.reconcile_sessions", phaseStart, map[string]any{
 		"open_session_count":             len(open),
@@ -3071,7 +3232,17 @@ func (cr *CityRuntime) shutdown() {
 		if cr.forceStopRequested() {
 			gracefulTimeout = 0
 		}
-		if cr.od != nil || len(cr.retiredOrderDispatchers) > 0 {
+		// ga-cteherb: an off-path order dispatch may still own the
+		// dispatcher state; give it the order-drain budget to finish and
+		// skip the drain if it does not (orphaned tracking beads are swept
+		// on next start, as for any drain timeout).
+		offPathWait := orderShutdownDrainTimeout(total)
+		if cr.forceStopRequested() {
+			offPathWait = 0
+		}
+		if !cr.waitForOffPathOrderDispatch(offPathWait) {
+			fmt.Fprintf(cr.stderr, "%s: shutdown: off-path order dispatch still running; skipping order dispatcher drain\n", cr.logPrefix) //nolint:errcheck // best-effort stderr
+		} else if cr.od != nil || len(cr.retiredOrderDispatchers) > 0 {
 			drainTimeout := orderShutdownDrainTimeout(total)
 			if cr.forceStopRequested() {
 				drainTimeout = 0
