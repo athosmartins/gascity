@@ -313,23 +313,59 @@ func SeedCounterFromExistingIssuesTx(ctx context.Context, tx DBTX, prefix string
 	return nil
 }
 
+const (
+	// adaptiveCountLimit caps how many ids a create may read to size its hash.
+	adaptiveCountLimit = 1000
+	// adaptiveLargeCount is the size assumed once that cap is reached. With the
+	// default config it selects 7 characters, which the exact count would
+	// select for any size from about 35k to 212k ids.
+	adaptiveLargeCount = 200_000
+)
+
 // GetAdaptiveIDLengthTx returns the appropriate hash length based on database size.
-//
-//nolint:gosec // G201: table is a hardcoded constant
 func GetAdaptiveIDLengthTx(ctx context.Context, tx DBTX, table, prefix string) (int, error) {
-	var count int
-	err := tx.QueryRowContext(ctx, fmt.Sprintf(`
-		SELECT COUNT(*)
-		FROM %s
-		WHERE id LIKE CONCAT(?, '-%%')
-		  AND INSTR(SUBSTRING(id, LENGTH(?) + 2), '.') = 0
-	`, table), prefix, prefix).Scan(&count)
+	cfg := GetAdaptiveConfigTx(ctx, tx)
+	if cfg.MinLength >= cfg.MaxLength {
+		return cfg.MaxLength, nil // fixed length: the size does not matter
+	}
+	count, err := CountIDsForLengthTx(ctx, tx, table, prefix)
 	if err != nil {
 		return 6, err
 	}
-
-	cfg := GetAdaptiveConfigTx(ctx, tx)
 	return ComputeAdaptiveLength(count, cfg), nil
+}
+
+// CountIDsForLengthTx returns the database size to feed ComputeAdaptiveLength:
+// the exact number of top-level ids under prefix while fewer than
+// adaptiveCountLimit ids (children included) carry it, adaptiveLargeCount
+// otherwise.
+//
+// It must stay bounded, because every create runs it. Counting the whole
+// prefix took over 30 s on a loaded 66k-issue database, outlived the read
+// timeout and failed the create (ga-l23lwma). The range predicate, unlike LIKE
+// on an expression, lets the primary key serve the read and the LIMIT stop it.
+//
+// Precision past the limit is not needed: the length only tunes how often a
+// candidate collides, and every candidate is still checked by id. The cost is
+// that databases between the limit and about 35k ids mint 7 characters where
+// the exact count would have picked 5 or 6.
+//
+//nolint:gosec // G201: table is a hardcoded constant
+func CountIDsForLengthTx(ctx context.Context, tx DBTX, table, prefix string) (int, error) {
+	var read, topLevel int
+	// '.' is the byte after '-', so ["p-", "p.") is every id starting with "p-".
+	err := tx.QueryRowContext(ctx, fmt.Sprintf(`
+		SELECT COUNT(*),
+		       COUNT(CASE WHEN INSTR(SUBSTRING(id, LENGTH(?) + 2), '.') = 0 THEN 1 END)
+		FROM (SELECT id FROM %s WHERE id >= ? AND id < ? LIMIT %d) AS bounded
+	`, table, adaptiveCountLimit), prefix, prefix+"-", prefix+".").Scan(&read, &topLevel)
+	if err != nil {
+		return 0, err
+	}
+	if read >= adaptiveCountLimit {
+		return adaptiveLargeCount, nil
+	}
+	return topLevel, nil
 }
 
 // AdaptiveIDConfig holds configuration for adaptive ID length computation.

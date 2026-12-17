@@ -67,6 +67,9 @@ type IssueSQLRepository interface {
 	AsOf(ctx context.Context, id, ref string) (*types.Issue, error)
 	GetByIDs(ctx context.Context, ids []string, opts IssueTableOpts) ([]*types.Issue, error)
 	Exists(ctx context.Context, id string, opts IssueTableOpts) (bool, error)
+	// CountForPrefix sizes the database for ComputeAdaptiveLength. It is a
+	// bounded read: past a fixed limit it reports an assumed large size, not an
+	// exact count (see issueops.CountIDsForLengthTx).
 	CountForPrefix(ctx context.Context, prefix string, opts IssueTableOpts) (int, error)
 	NextCounterID(ctx context.Context, prefix string) (int, error)
 	SearchAcrossIssuesAndWisps(ctx context.Context, query string, filter types.IssueFilter) (SearchPage, error)
