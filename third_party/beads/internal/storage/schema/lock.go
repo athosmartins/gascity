@@ -10,6 +10,8 @@ import (
 	"strings"
 	"sync/atomic"
 	"time"
+
+	"github.com/steveyegge/beads/internal/debug"
 )
 
 const (
@@ -182,6 +184,23 @@ func MigrateUpWithLock(ctx context.Context, conn *sql.Conn, databaseName string,
 	}
 
 	lockName := MigrationLockName(databaseName)
+
+	// Steady state: the schema is already current and the locked pass would be
+	// a no-op. Confirm that without the lock, so concurrent opens do not
+	// serialize on it (see schemaConfirmedCurrent). Any doubt runs the locked
+	// pass. Skipped for fresh-bootstrap heal authority: that caller just created
+	// the database, and its first statement must stay GET_LOCK.
+	current := false
+	if o.freshBootstrapHeal == nil {
+		var probeErr error
+		if current, probeErr = schemaConfirmedCurrent(ctx, conn, databaseName); probeErr != nil {
+			debug.Logf("schema: pre-lock check unavailable for %q, taking the migration lock: %v\n", databaseName, probeErr)
+		}
+		if current && migrationLockFree(ctx, conn, lockName) {
+			return 0, nil
+		}
+	}
+
 	if err := AcquireMigrationLock(ctx, conn, lockName); err != nil {
 		return 0, err
 	}
@@ -190,6 +209,12 @@ func MigrateUpWithLock(ctx context.Context, conn *sql.Conn, databaseName string,
 			err = errors.Join(err, releaseErr)
 		}
 	}()
+	if current {
+		// Holding the lock proves that any migration pass that was running
+		// during the check is over. Nothing is left to do, so give it straight
+		// back: a no-op pass here would keep the queue that made it busy alive.
+		return 0, nil
+	}
 	if o.lockedPreparation != nil && o.lockedPreparation.fn != nil {
 		capability, preparationErr := o.lockedPreparation.fn(ctx, conn)
 		if preparationErr != nil {
