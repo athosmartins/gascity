@@ -1860,6 +1860,30 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 							}
 							continue
 						}
+						// Interactive crew (resume-wake agent launched with Remote
+						// Control) is never drained or restarted for a config drift of
+						// ANY kind (ga-fsm94q1). A human reaches it through the Claude
+						// app, which no probe above can see: Remote Control is not a
+						// tmux client, the crew need not be pinned, and between two
+						// turns there is no pending interaction. Without this clause
+						// such a session fell through to beginSessionDrain below and
+						// vanished from the app mid-conversation. Probe-independent on
+						// purpose, like the always-on named clause further down: it has
+						// no false negative to destroy conversation context. The drift
+						// is NOT accepted (started_config_hash stays) — it stays
+						// pending and lands at the next natural restart; any in-flight
+						// config-drift drain is canceled. Creating-state sessions keep
+						// the existing behavior (a stuck start must still be recycled).
+						if sessionInteractiveCrewForConfigDrift(*session, cfg, cfgAgent, agentCfg, stateBeforeHeal) {
+							drainCancelled := cancelSessionConfigDriftDrain(*session, sp, dt)
+							if trace != nil {
+								trace.recordDecision("reconciler.session.config_drift", tp.TemplateName, name, "config_drift", string(TraceOutcomeDeferredActive), configDriftTracePayload(storedHash, currentHash, driftedFields, traceRecordPayload{
+									"active_reason":  "interactive_crew",
+									"drain_canceled": drainCancelled,
+								}), nil, "")
+							}
+							continue
+						}
 						if recentlyDeferredSessionAttachedConfigDrift(*session, clk, driftKey) {
 							if trace != nil {
 								trace.recordDecision("reconciler.session.config_drift", tp.TemplateName, name, "config_drift", string(TraceOutcomeDeferredAttached), configDriftTracePayload(storedHash, currentHash, driftedFields, traceRecordPayload{

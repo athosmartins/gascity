@@ -244,13 +244,15 @@ func sessionProtectedFromConfigDrift(
 // acceptConfigDriftAcrossSessions. Where the latter (gc reload --soft) accepts
 // drift for EVERY open session, this accepts drift in place ONLY for sessions
 // that sessionProtectedFromConfigDrift reports as attached / pinned / actively
-// running. Idle/unattached sessions are left untouched so the reconciler still
-// drains/restarts them on drift.
+// running, and for interactive crew (sessionInteractiveCrewForDriftAcceptance:
+// a resume-wake agent launched with Remote Control, which no attach/activity
+// probe can see; ga-fsm94q1). Idle/unattached sessions are left untouched so
+// the reconciler still drains/restarts them on drift.
 //
 // It runs on every config-changed tick that is NOT an explicit `gc reload
 // --soft` (i.e. internal config-watch reloads and plain `gc reload`), enforcing
 // the invariant that a config_revision change never drains, re-primes, or
-// restarts an attached, pinned, or active session.
+// restarts an attached, pinned, or active session, or an interactive crew.
 func acceptConfigDriftForProtectedSessions(
 	store beads.Store,
 	desired map[string]TemplateParams,
@@ -302,11 +304,14 @@ func acceptConfigDriftForProtectedSessions(
 		if storedHash == currentHash {
 			continue
 		}
-		// Only attached/pinned/active sessions are accepted in place; idle ones
-		// fall through to the reconciler. Evaluated only on a real drift so the
-		// (potentially live) attachment probe is not run for steady-state
-		// sessions.
-		if !sessionProtectedFromConfigDrift(session, sp, cityPath, store, cfg, name, clk) {
+		// Only attached/pinned/active sessions and interactive crew (Remote
+		// Control) are accepted in place; idle ones fall through to the
+		// reconciler. Evaluated only on a real drift so the (potentially live)
+		// attachment probe is not run for steady-state sessions. The crew clause
+		// is a pure predicate over the desired state: it adds no probe call, and
+		// it still holds when the attachment probe errors or reads idle.
+		if !sessionProtectedFromConfigDrift(session, sp, cityPath, store, cfg, name, clk) &&
+			!sessionInteractiveCrewForDriftAcceptance(session, cfg, tp, agentCfg) {
 			continue
 		}
 		if err := clearSoftReloadConfigDriftDrainAck(session, sp, dt); err != nil {
