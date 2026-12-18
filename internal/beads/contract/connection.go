@@ -5,13 +5,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net"
 	"net/netip"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/gastownhall/gascity/internal/fsys"
 	"github.com/gastownhall/gascity/internal/pidutil"
@@ -700,6 +698,16 @@ func readManagedRuntimeState(fs fsys.FS, cityRoot string) (managedRuntimeState, 
 	return state, nil
 }
 
+// validManagedRuntimeState reports whether the published managed-runtime state
+// still describes a Dolt this caller should dial. The state file is written
+// atomically, so once its fields, data dir and (for a local host) PID check out,
+// the only thing the port probe can add is "nobody listens". A probe that never
+// completed — a saturated host dropping SYNs — says nothing of the sort, so on a
+// local host (where the live PID corroborates the state) it keeps the state valid
+// and lets the real client dial the real port and report its own failure;
+// discarding the state there sends bd to port 0 (ga-e5jbpl). On a non-local host
+// there is no PID to lean on, the probe is the only evidence, and a miss stays a
+// miss.
 func validManagedRuntimeState(state managedRuntimeState, cityRoot string) bool {
 	if !state.Running || state.Port <= 0 || state.PID <= 0 {
 		return false
@@ -709,24 +717,20 @@ func validManagedRuntimeState(state managedRuntimeState, cityRoot string) bool {
 		return false
 	}
 	host := managedCityHost()
-	if managedCityHostRequiresLocalPID(host) && !contractPIDAlive(state.PID) {
+	pidCorroborates := managedCityHostRequiresLocalPID(host)
+	if pidCorroborates && !contractPIDAlive(state.PID) {
 		return false
 	}
-	return contractPortReachable(host, strconv.Itoa(state.Port))
+	switch ProbePort(host, strconv.Itoa(state.Port)) {
+	case PortProbeReachable:
+		return true
+	case PortProbeInconclusive:
+		return pidCorroborates
+	default:
+		return false
+	}
 }
 
 func contractPIDAlive(pid int) bool {
 	return pidutil.Alive(pid)
-}
-
-func contractPortReachable(host, port string) bool {
-	if strings.TrimSpace(port) == "" {
-		return false
-	}
-	conn, err := net.DialTimeout("tcp", net.JoinHostPort(host, port), 250*time.Millisecond)
-	if err != nil {
-		return false
-	}
-	_ = conn.Close()
-	return true
 }

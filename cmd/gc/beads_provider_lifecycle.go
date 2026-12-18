@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io"
 	"log"
-	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -1354,16 +1353,13 @@ func pidAlive(pid int) bool {
 	return pidutil.Alive(pid)
 }
 
+// doltPortReachable reports whether the managed Dolt port accepted a
+// connection. The probe retries a dial that timed out (a saturated host drops
+// SYNs; a single 250ms attempt read that as "down"), but a probe that never
+// completed still answers false here: the callers of this bool decide on port
+// selection and publication, where "assume it is alive" needs a per-site audit.
 func doltPortReachable(port string) bool {
-	if strings.TrimSpace(port) == "" {
-		return false
-	}
-	conn, err := net.DialTimeout("tcp", net.JoinHostPort("127.0.0.1", port), 250*time.Millisecond)
-	if err != nil {
-		return false
-	}
-	_ = conn.Close()
-	return true
+	return contract.ProbePort("127.0.0.1", strings.TrimSpace(port)) == contract.PortProbeReachable
 }
 
 // writeDoltPortFile writes the managed Dolt port into dir/.beads/dolt-server.port.
