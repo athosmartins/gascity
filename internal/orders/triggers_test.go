@@ -452,3 +452,67 @@ func TestMaxSeqFromLabelsEmpty(t *testing.T) {
 		})
 	}
 }
+
+func TestCheckTriggerCronNeverRunFirstSeenCatchesUp(t *testing.T) {
+	a := Order{Name: "nightly", Trigger: "cron", Schedule: "30 13 * * *"}
+	firstSeen := time.Date(2026, 12, 9, 13, 20, 0, 0, time.UTC)
+	now := time.Date(2026, 12, 9, 13, 45, 0, 0, time.UTC) // 13:30 elapsed unevaluated
+
+	got := CheckTriggerWithOptions(a, now, neverRan, nil, nil, TriggerOptions{FirstSeen: firstSeen})
+	if !got.Due {
+		t.Fatalf("Due = false (%s), want true: 13:30 fell after FirstSeen", got.Reason)
+	}
+	if !got.LastRun.IsZero() {
+		t.Errorf("LastRun = %v, want zero (never run)", got.LastRun)
+	}
+}
+
+func TestCheckTriggerCronNeverRunFirstSeenDoesNotBackfill(t *testing.T) {
+	a := Order{Name: "nightly", Trigger: "cron", Schedule: "30 13 * * *"}
+	firstSeen := time.Date(2026, 12, 9, 13, 45, 0, 0, time.UTC) // after today's 13:30
+	now := time.Date(2026, 12, 9, 14, 10, 0, 0, time.UTC)
+
+	got := CheckTriggerWithOptions(a, now, neverRan, nil, nil, TriggerOptions{FirstSeen: firstSeen})
+	if got.Due {
+		t.Fatalf("Due = true (%s), want false: 13:30 predates FirstSeen", got.Reason)
+	}
+}
+
+func TestCheckTriggerCronNeverRunWithoutFirstSeenKeepsExactMatchOnly(t *testing.T) {
+	a := Order{Name: "nightly", Trigger: "cron", Schedule: "30 13 * * *"}
+	now := time.Date(2026, 12, 9, 13, 45, 0, 0, time.UTC)
+
+	if got := CheckTrigger(a, now, neverRan, nil, nil); got.Due {
+		t.Fatalf("Due = true (%s), want false: no FirstSeen means no catch-up for a never-run order", got.Reason)
+	}
+	exact := time.Date(2026, 12, 9, 13, 30, 5, 0, time.UTC)
+	if got := CheckTrigger(a, exact, neverRan, nil, nil); !got.Due {
+		t.Fatalf("Due = false (%s), want true on the exact scheduled minute", got.Reason)
+	}
+}
+
+func TestCheckTriggerCronFirstSeenIgnoredWhenOrderHasHistory(t *testing.T) {
+	a := Order{Name: "nightly", Trigger: "cron", Schedule: "30 13 * * *"}
+	last := time.Date(2026, 12, 9, 13, 31, 0, 0, time.UTC) // today's slot already ran
+	lastRunFn := func(string) (time.Time, error) { return last, nil }
+	// FirstSeen is old; if it were honored the scan would re-find 13:30.
+	opts := TriggerOptions{FirstSeen: time.Date(2026, 12, 9, 13, 0, 0, 0, time.UTC)}
+	now := time.Date(2026, 12, 9, 14, 10, 0, 0, time.UTC)
+
+	if got := CheckTriggerWithOptions(a, now, lastRunFn, nil, nil, opts); got.Due {
+		t.Fatalf("Due = true (%s), want false: history wins over FirstSeen", got.Reason)
+	}
+}
+
+func TestCheckTriggerCronNeverRunFirstSeenLookbackIsBounded(t *testing.T) {
+	// An order first seen years ago must not spin a multi-year scan; the
+	// 366-day cap applies and a daily schedule is still found inside it.
+	a := Order{Name: "nightly", Trigger: "cron", Schedule: "30 13 * * *"}
+	firstSeen := time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC)
+	now := time.Date(2026, 12, 9, 13, 45, 0, 0, time.UTC)
+
+	got := CheckTriggerWithOptions(a, now, neverRan, nil, nil, TriggerOptions{FirstSeen: firstSeen})
+	if !got.Due {
+		t.Fatalf("Due = false (%s), want true within the bounded lookback", got.Reason)
+	}
+}

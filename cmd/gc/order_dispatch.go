@@ -268,6 +268,10 @@ type memoryOrderDispatcher struct {
 	cityName             string
 	cacheMu              sync.Mutex
 	lastRunCache         map[string]time.Time
+	// firstSeen records, per order, the first instant dispatch() evaluated it
+	// in this controller life (guarded by cacheMu). It lets a never-run cron
+	// order catch up on occurrences missed after it was first seen (ga-yv7t1z9).
+	firstSeen map[string]time.Time
 
 	dispatchCtx    context.Context
 	dispatchCancel context.CancelFunc
@@ -557,6 +561,9 @@ func (m *memoryOrderDispatcher) dispatch(ctx context.Context, cityPath string, n
 				return
 			}
 			continue
+		}
+		if a.Trigger == "cron" {
+			triggerOpts.FirstSeen = m.markFirstSeen(scoped, storeKeysForGate, now)
 		}
 		result := orders.CheckTriggerWithOptions(a, now, lastRunFn, m.ep, cursorFn, triggerOpts)
 		if lastRunErr != nil {
@@ -948,6 +955,24 @@ func (m *memoryOrderDispatcher) cachedLastRun(orderName string, storeKeys []stri
 	}
 	m.rememberLastRun(orderName, storeKeys, last)
 	return last, false, nil
+}
+
+// markFirstSeen returns the instant this order was first evaluated by this
+// dispatcher, recording now on the first call. In-memory only: a controller
+// restart starts the window over, so a never-run cron order never back-fills
+// occurrences from before the controller saw it.
+func (m *memoryOrderDispatcher) markFirstSeen(orderName string, storeKeys []string, now time.Time) time.Time {
+	key := orderHistoryCacheKey(orderName, storeKeys)
+	m.cacheMu.Lock()
+	defer m.cacheMu.Unlock()
+	if m.firstSeen == nil {
+		m.firstSeen = make(map[string]time.Time)
+	}
+	if seen, ok := m.firstSeen[key]; ok {
+		return seen
+	}
+	m.firstSeen[key] = now
+	return now
 }
 
 func (m *memoryOrderDispatcher) rememberLastRun(orderName string, storeKeys []string, last time.Time) {

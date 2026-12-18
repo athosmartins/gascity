@@ -38,6 +38,14 @@ type TriggerOptions struct {
 	ConditionDir     string
 	ConditionEnv     []string
 	ConditionTimeout time.Duration
+	// FirstSeen is the instant the dispatcher first evaluated this order in
+	// the current controller life. Only the cron trigger reads it, and only
+	// when the order has no run history: it bounds the catch-up scan so a
+	// never-run order still fires for occurrences that fell AFTER it was first
+	// seen (the controller tick under load rarely lands on the exact scheduled
+	// minute), without back-filling occurrences that predate it. Zero means
+	// "unknown" and keeps the old behavior (exact-minute match only).
+	FirstSeen time.Time
 }
 
 var (
@@ -63,7 +71,7 @@ func CheckTriggerWithOptions(a Order, now time.Time, lastRunFn LastRunFunc, ep e
 	case "cooldown":
 		return checkCooldown(a, now, lastRunFn)
 	case "cron":
-		return checkCron(a, now, lastRunFn)
+		return checkCron(a, now, lastRunFn, opts)
 	case "condition":
 		return checkCondition(a, opts)
 	case "event":
@@ -117,7 +125,7 @@ func checkCooldown(a Order, now time.Time, lastRunFn LastRunFunc) TriggerResult 
 // "0 */4 * * *" order miss every boundary (gastown td-4kziysy) because the
 // controller's eval cadence rarely coincides with a once-per-4h minute.
 // Schedule format: "minute hour day-of-month month day-of-week" (5 fields).
-func checkCron(a Order, now time.Time, lastRunFn LastRunFunc) TriggerResult {
+func checkCron(a Order, now time.Time, lastRunFn LastRunFunc, opts TriggerOptions) TriggerResult {
 	fields := strings.Fields(a.Schedule)
 	if len(fields) != 5 {
 		return TriggerResult{Due: false, Reason: fmt.Sprintf("bad cron schedule: want 5 fields, got %d", len(fields))}
@@ -150,17 +158,30 @@ func checkCron(a Order, now time.Time, lastRunFn LastRunFunc) TriggerResult {
 	// may have elapsed since lastRun without an evaluation landing on it. Scan
 	// minute-by-minute from just after lastRun up to now; any match is a missed
 	// occurrence that is now due. Bounded lookback so a very old lastRun cannot
-	// spin (it is overdue regardless). Skipped when lastRun is zero (never run):
-	// such an order fires only on an exact match, never back-filling history.
-	if !last.IsZero() {
+	// spin (it is overdue regardless).
+	//
+	// A never-run order (lastRun zero) has no history to scan from, and must
+	// never back-fill the past. When the caller knows when the order was first
+	// evaluated (opts.FirstSeen), scan from that minute instead: occurrences
+	// after the order was first seen are real misses (ga-yv7t1z9). Without
+	// FirstSeen the order fires only on an exact match, as before.
+	var scanFrom time.Time
+	reason := "cron: caught up missed occurrence"
+	switch {
+	case !last.IsZero():
+		scanFrom = last.Truncate(time.Minute).Add(time.Minute)
+	case !opts.FirstSeen.IsZero():
+		scanFrom = opts.FirstSeen.Truncate(time.Minute)
+		reason = "cron: caught up missed occurrence since first evaluation"
+	}
+	if !scanFrom.IsZero() {
 		const maxCatchupLookback = 366 * 24 * time.Hour
-		start := last.Truncate(time.Minute).Add(time.Minute)
-		if floor := now.Add(-maxCatchupLookback).Truncate(time.Minute); start.Before(floor) {
-			start = floor
+		if floor := now.Add(-maxCatchupLookback).Truncate(time.Minute); scanFrom.Before(floor) {
+			scanFrom = floor
 		}
-		for t := start; !t.After(now); t = t.Add(time.Minute) {
+		for t := scanFrom; !t.After(now); t = t.Add(time.Minute) {
 			if matchesAt(t) {
-				return TriggerResult{Due: true, Reason: "cron: caught up missed occurrence", LastRun: last}
+				return TriggerResult{Due: true, Reason: reason, LastRun: last}
 			}
 		}
 	}
