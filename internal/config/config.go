@@ -4132,6 +4132,99 @@ func poolDemandOriginGateScript() string {
 		`esac; `
 }
 
+// ga-ica007: the rendered 1a/1b/1c texts run `bd ... 2>/dev/null | jq ... 2>/dev/null`
+// at every stage, so a bd that fails, or an answer jq refuses (ONE raw 0x08 byte in a
+// string is enough: jq 1.8 rejects the whole document), comes out as `[]` with exit 0
+// and nothing on stderr — "could not read" and "queue is empty" are the same answer, and
+// a worker that reads `[]` as "no work" drains while a bead waits. The city versions the
+// same probes as scripts that keep the three states apart (answer / `[]` / could not
+// read = `[]` + a line on stderr + exit 3): packs/town-deltas/assets/scripts/
+// pool-probe-assigned.sh (<1a|1b>, ga-ica007) and pool-probe.sh (<target>, ga-witezg).
+// The rendered text now DELEGATES to them when they are readable, and falls back to the
+// old text when they are not (no city, an older checkout), so the engine keeps working
+// on any tree. Three cases keep the old text: the legacy control-dispatcher branch (two
+// targets, the scripts take one), includeEphemeralReady (bd 1.0.5 ready semantics drops
+// the ephemeral tier the scripts carry), and every agent but the dog (see
+// cityProbeDelegationAgent).
+//
+// The lookup is the one wo_pick uses for work-order.sh: $GC_CITY_PATH, else $GC_CITY,
+// plus packs/town-deltas/assets/scripts; first one set wins, no cascade.
+const cityProbeScriptsRel = "packs/town-deltas/assets/scripts"
+
+func cityProbeScriptsLookupShell() string {
+	return `ga_root="${GC_CITY_PATH:-}"; [ -n "$ga_root" ] || ga_root="${GC_CITY:-}"; ` +
+		`ga_dir="$ga_root/` + cityProbeScriptsRel + `"; `
+}
+
+// cityAssignedProbeDelegationScript is the prefix of the assigned-in-progress (step
+// "1a") and assigned-ready (step "1b") queries: `exec` hands stdout, stderr and the
+// exit status to the script untouched (exit 3 = could not read; never `[]`/0).
+func cityAssignedProbeDelegationScript(step string) string {
+	return cityProbeScriptsLookupShell() +
+		`if [ -n "$ga_root" ] && [ -r "$ga_dir/pool-probe-assigned.sh" ]; then ` +
+		`exec sh "$ga_dir/pool-probe-assigned.sh" ` + step + `; fi; `
+}
+
+// cityPoolProbeDelegationScript is the prefix of the routed-pool-only query (Step 1c,
+// $1 = the pool target): the script's stdout, stderr and exit status pass through.
+func cityPoolProbeDelegationScript() string {
+	return cityProbeScriptsLookupShell() +
+		`if [ -n "$ga_root" ] && [ -r "$ga_dir/pool-probe.sh" ]; then ` +
+		`exec sh "$ga_dir/pool-probe.sh" "$1"; fi; `
+}
+
+// cityWorkQueryDelegationScript is the prefix of the full work query (1a, then 1b,
+// then 1c with $1 = the pool target), same order and same first-answer-wins as the
+// text it fronts. A tier that could not be read is remembered, not forgotten: if no
+// later tier finds a bead the query ends with the SCRIPT's non-zero status (stdout
+// `[]` where the text prints it), so the caller sees an error, not "no work". 1a/1b
+// run only when a session identity exists, as in the text (its loop skips empty ids).
+func cityWorkQueryDelegationScript() string {
+	return cityProbeScriptsLookupShell() +
+		`if [ -n "$ga_root" ] && [ -r "$ga_dir/pool-probe-assigned.sh" ] && [ -r "$ga_dir/pool-probe.sh" ]; then ` +
+		`ga_bad=0; ` +
+		`if [ -n "$GC_SESSION_ID$GC_SESSION_NAME$GC_ALIAS" ]; then ` +
+		`for ga_st in 1a 1b; do ` +
+		`ga_r=$(sh "$ga_dir/pool-probe-assigned.sh" "$ga_st"); ga_rc=$?; ` +
+		`if [ -n "$ga_r" ] && [ "$ga_r" != "[]" ]; then printf "%s" "$ga_r"; exit 0; fi; ` +
+		`[ "$ga_rc" -eq 0 ] || ga_bad=$ga_rc; ` +
+		`done; ` +
+		`fi; ` +
+		poolDemandOriginGateScriptExiting(`"$ga_bad"`) +
+		`ga_r=$(sh "$ga_dir/pool-probe.sh" "$1"); ga_rc=$?; ` +
+		`if [ -n "$ga_r" ] && [ "$ga_r" != "[]" ]; then printf "%s" "$ga_r"; exit 0; fi; ` +
+		`[ "$ga_rc" -eq 0 ] || ga_bad=$ga_rc; ` +
+		`printf "[]"; exit "$ga_bad"; ` +
+		`fi; `
+}
+
+// cityProbeDelegationAgent is the ONE agent whose rendered texts delegate. The scripts are
+// the dog pool's probes: pool-probe.sh carries the dog pool's own filters (gate focus mode,
+// disk hold, delivered-awaiting-gate drop) and both scripts are selftested against the dog's
+// texts only. Delegating for every agent would hand those filters to crews, reviewers,
+// polecats and the wa/ps workers; widening it is a follow-up, pool by pool, after a measure.
+const cityProbeDelegationAgent = "dog"
+
+// workQueryCityDelegation returns the delegation prefix, or "" when the old text must
+// run alone: any agent but the dog (see cityProbeDelegationAgent), or bd 1.0.5 ready
+// semantics (the scripts are the includeEphemeralReady=false probe, see the block comment
+// above).
+func workQueryCityDelegation(a *Agent, includeEphemeralReady bool, prefix string) string {
+	if includeEphemeralReady || a.Name != cityProbeDelegationAgent || a.Dir != "" {
+		return ""
+	}
+	return prefix
+}
+
+// poolDemandOriginGateScriptExiting is poolDemandOriginGateScript with a chosen exit
+// status, so a tier that could not be read before the gate is not turned into 0.
+func poolDemandOriginGateScriptExiting(status string) string {
+	return `case "$GC_SESSION_ORIGIN" in ` +
+		`ephemeral|"") ;; ` +
+		`*) exit ` + status + ` ;; ` +
+		`esac; `
+}
+
 func routedPoolWorkQueryProbeScript(includeEphemeralReady bool, targetCount int) string {
 	script := workOrderPickFunctionScript() + poolDemandOriginGateScript() + poolDemandFirstRowFunctionScript(includeEphemeralReady)
 	for i := 1; i <= targetCount; i++ {
@@ -4199,7 +4292,8 @@ func (a *Agent) effectiveWorkQuery(includeEphemeralReady bool) string {
 	target := a.poolDemandTarget()
 	legacyTarget := legacyWorkflowControlQualifiedName(target)
 	if legacyTarget == "" {
-		script := workOrderPickFunctionScript() +
+		script := workQueryCityDelegation(a, includeEphemeralReady, cityWorkQueryDelegationScript()) +
+			workOrderPickFunctionScript() +
 			standardAssignedWorkQueryScript(includeEphemeralReady) +
 			poolDemandOriginGateScript() +
 			poolDemandFirstRowFunctionScript(includeEphemeralReady) +
@@ -4239,7 +4333,7 @@ func (a *Agent) effectiveAssignedInProgressQuery(includeEphemeralReady bool) str
 	if legacyWorkflowControlQualifiedName(target) != "" {
 		return shellquote.Join([]string{"sh", "-c", workOrderPickFunctionScript() + legacyControlAssignedInProgressWorkQueryScript(includeEphemeralReady) + `printf "[]"`})
 	}
-	return shellquote.Join([]string{"sh", "-c", workOrderPickFunctionScript() + standardAssignedInProgressWorkQueryScript(includeEphemeralReady) + `printf "[]"`})
+	return shellquote.Join([]string{"sh", "-c", workQueryCityDelegation(a, includeEphemeralReady, cityAssignedProbeDelegationScript("1a")) + workOrderPickFunctionScript() + standardAssignedInProgressWorkQueryScript(includeEphemeralReady) + `printf "[]"`})
 }
 
 // EffectiveAssignedReadyQuery returns the assigned-ready-only command for
@@ -4264,7 +4358,7 @@ func (a *Agent) effectiveAssignedReadyQuery(includeEphemeralReady bool) string {
 	if legacyWorkflowControlQualifiedName(target) != "" {
 		return shellquote.Join([]string{"sh", "-c", workOrderPickFunctionScript() + legacyControlAssignedReadyWorkQueryScript(includeEphemeralReady) + `printf "[]"`})
 	}
-	return shellquote.Join([]string{"sh", "-c", workOrderPickFunctionScript() + standardAssignedReadyWorkQueryScript(includeEphemeralReady) + `printf "[]"`})
+	return shellquote.Join([]string{"sh", "-c", workQueryCityDelegation(a, includeEphemeralReady, cityAssignedProbeDelegationScript("1b")) + workOrderPickFunctionScript() + standardAssignedReadyWorkQueryScript(includeEphemeralReady) + `printf "[]"`})
 }
 
 // EffectiveRoutedPoolQuery returns the routed-pool-only command for prompt
@@ -4287,7 +4381,9 @@ func (a *Agent) effectiveRoutedPoolQuery(includeEphemeralReady bool) string {
 	target := a.poolDemandTarget()
 	legacyTarget := legacyWorkflowControlQualifiedName(target)
 	if legacyTarget == "" {
-		return routedPoolWorkQueryCommand(includeEphemeralReady, target)
+		// ga-ica007: the prompt-side Step 1c delegates to the city's pool-probe.sh too.
+		prefix := workQueryCityDelegation(a, includeEphemeralReady, cityPoolProbeDelegationScript())
+		return shellquote.Join([]string{"sh", "-c", prefix + routedPoolWorkQueryProbeScript(includeEphemeralReady, 1), "--", target})
 	}
 	return routedPoolWorkQueryCommand(includeEphemeralReady, target, legacyTarget)
 }
