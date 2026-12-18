@@ -14,6 +14,8 @@ import (
 	"fmt"
 	"log"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gastownhall/gascity/internal/beads"
@@ -215,9 +217,15 @@ func (m *Manager) transportForBead(b beads.Bead, sessName string) (string, bool)
 			return transport, true
 		}
 	}
-	if m.sp != nil && m.sp.IsRunning(sessName) {
-		return "", false
-	}
+	// No metadata, no MCP marker, no pending create and no detector (or the
+	// detector found nothing): the transport is the default one, "". This
+	// used to end with `if m.sp.IsRunning(sessName) { return "", false }` —
+	// both branches returned the same value, so the answer was discarded and
+	// the call cost a runtime round trip per listed session for nothing: one
+	// ssh per remote session on the exec/hybrid provider, a StateCache lookup
+	// (and a process-table re-fetch once its 2 s TTL lapses) on tmux
+	// (ga-8iup13o). Listing liveness is asked once, in infoFromBead, and only
+	// for beads that claim to be active.
 	return "", false
 }
 
@@ -1506,11 +1514,20 @@ func (m *Manager) ListFull(stateFilter string, templateFilter string) (*ListResu
 	return m.ListFullFromBeads(all, stateFilter, templateFilter), nil
 }
 
+// listProbeConcurrency bounds how many sessions ListFullFromBeads asks the
+// runtime about at the same time. The per-session questions (is it running, is
+// it attached, when was it last active) are subprocess or network round trips
+// on every real provider (tmux, ssh, k8s), so asking one session after the
+// other makes a listing cost N x latency (ga-8iup13o: 35-79 s for ~65 sessions
+// on a loaded host). The providers are already driven from concurrent API
+// handlers, the reconciler and the CLI, so they are safe to call in parallel.
+const listProbeConcurrency = 8
+
 // ListFullFromBeads is like ListFull but reuses a caller-supplied slice of
 // session-labeled beads. Callers that already loaded session beads can avoid
 // a second store scan by passing the same slice here.
 func (m *Manager) ListFullFromBeads(all []beads.Bead, stateFilter string, templateFilter string) *ListResult {
-	result := make([]Info, 0, len(all))
+	selected := make([]beads.Bead, 0, len(all))
 	for _, b := range all {
 		if !IsSessionBeadOrRepairable(b) {
 			continue
@@ -1549,9 +1566,58 @@ func (m *Manager) ListFullFromBeads(all []beads.Bead, stateFilter string, templa
 			continue
 		}
 
-		result = append(result, m.infoFromBead(b))
+		selected = append(selected, b)
 	}
-	return &ListResult{Sessions: result, Beads: all}
+	return &ListResult{Sessions: m.infosFromBeads(selected), Beads: all}
+}
+
+// infosFromBeads builds the Info of every bead, keeping the order of beads.
+// Up to listProbeConcurrency beads are resolved at once; a panic in a worker
+// is re-raised on the calling goroutine so callers that recover (HTTP
+// handlers, the CLI) see it exactly as they did when the loop was serial.
+func (m *Manager) infosFromBeads(selected []beads.Bead) []Info {
+	infos := make([]Info, len(selected))
+	workers := min(listProbeConcurrency, len(selected))
+	if workers <= 1 {
+		for i, b := range selected {
+			infos[i] = m.infoFromBead(b)
+		}
+		return infos
+	}
+
+	var (
+		next     atomic.Int64
+		wg       sync.WaitGroup
+		panicMu  sync.Mutex
+		panicVal any
+	)
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			defer func() {
+				if r := recover(); r != nil {
+					panicMu.Lock()
+					if panicVal == nil {
+						panicVal = r
+					}
+					panicMu.Unlock()
+				}
+			}()
+			for {
+				i := int(next.Add(1)) - 1
+				if i >= len(selected) {
+					return
+				}
+				infos[i] = m.infoFromBead(selected[i])
+			}
+		}()
+	}
+	wg.Wait()
+	if panicVal != nil {
+		panic(panicVal)
+	}
+	return infos
 }
 
 // Peek captures the last N lines of output from the session.
