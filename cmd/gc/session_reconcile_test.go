@@ -2021,6 +2021,7 @@ func TestHealState_ClearsStaleResumeMetadata(t *testing.T) {
 		sessionKey             string
 		startedConfigHash      string
 		namedAlways            bool
+		pinnedManual           bool
 		wantKeyCleared         bool
 		wantStartedHashCleared bool
 	}{
@@ -2153,6 +2154,28 @@ func TestHealState_ClearsStaleResumeMetadata(t *testing.T) {
 			wantStartedHashCleared: true,
 		},
 		{
+			// ga-4gg4a72: a pinned manual crew whose runtime died must come back
+			// on the SAME conversation (--resume <session_key>), not a fresh one.
+			name:                   "pinned manual awake with no drain reason — resume metadata preserved",
+			prevState:              "awake",
+			sleepReason:            "",
+			sessionKey:             "abc-123",
+			startedConfigHash:      "hash-before",
+			pinnedManual:           true,
+			wantKeyCleared:         false,
+			wantStartedHashCleared: false,
+		},
+		{
+			// Control: manual WITHOUT the pin keeps the unexpected-death reset.
+			name:                   "unpinned manual awake with no drain reason — resume metadata cleared",
+			prevState:              "awake",
+			sleepReason:            "",
+			sessionKey:             "abc-123",
+			startedConfigHash:      "hash-before",
+			wantKeyCleared:         true,
+			wantStartedHashCleared: true,
+		},
+		{
 			name:                   "named-always awake with no drain reason — resume metadata preserved",
 			prevState:              "awake",
 			sleepReason:            "",
@@ -2175,6 +2198,10 @@ func TestHealState_ClearsStaleResumeMetadata(t *testing.T) {
 				"session_key":         tt.sessionKey,
 				"started_config_hash": tt.startedConfigHash,
 			})
+			if tt.pinnedManual {
+				session.Metadata["session_origin"] = "manual"
+				session.Metadata["pin_awake"] = "true"
+			}
 			if tt.namedAlways {
 				session.Metadata[namedSessionMetadataKey] = "true"
 				session.Metadata[namedSessionIdentityMetadata] = "mayor"

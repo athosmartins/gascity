@@ -1060,7 +1060,18 @@ func healStatePatchWithRollback(session beads.Bead, alive bool, clk clock.Clock,
 			batch["sleep_reason"] = "failed-create"
 		}
 		if view.ResetContinuation || stalePendingCreateRollback {
-			if !isNamedSessionBead(session) || namedSessionMode(session) != "always" {
+			// ga-4gg4a72: a pinned manual crew whose runtime died without a
+			// deliberate sleep reason must come back on the SAME conversation
+			// (--resume <session_key>), like a named "always" session; wiping
+			// the key made every crew restart a blank conversation. A rollback
+			// of a stale create is different (that conversation never ran), so
+			// it still resets. A wake that fails clears the key itself
+			// (recordWakeFailure), so a corrupt conversation still self-heals.
+			//
+			// vazio → sem pin_awake/manual, reinicia limpo como antes;
+			// falhou/ilegível → idem (só "true" exato conta como pin).
+			keepConversation := !stalePendingCreateRollback && keepSessionBeadOpenOnRuntimeDeath(session)
+			if !keepConversation && (!isNamedSessionBead(session) || namedSessionMode(session) != "always") {
 				batch["session_key"] = ""
 				batch["started_config_hash"] = ""
 				batch["continuation_reset_pending"] = "true"

@@ -1967,6 +1967,23 @@ func cleanupDeadRuntimeSessionCorpses(
 			fmt.Fprintf(stderr, "session reconciler: cleaning dead runtime session %s: %v\n", name, err) //nolint:errcheck
 			continue
 		}
+		// ga-4gg4a72: a pinned manual session (gc session pin → pin_awake=true,
+		// the crews) is the operator's durable "keep this session alive". The
+		// dead pane is cleared above so the name is free for the restart, but
+		// the bead stays OPEN: the reconciler's pin wake cause then reopens it
+		// (resuming the conversation, see healStatePatchWithRollback). Closing
+		// it here is permanent — a closed bead is never revived — which left
+		// six crews down for 5h after the 18/12 03:56 mass kill. The #2437
+		// alias worry below does not apply: the successor is this same bead,
+		// so EnsureAliasAvailable never sees a second claimant.
+		//
+		// vazio → sem pin_awake, segue o fechamento de sempre; falhou/ilegível →
+		// qualquer valor diferente de "true" também não é pin (comportamento antigo).
+		if keepSessionBeadOpenOnRuntimeDeath(b) {
+			fmt.Fprintf(stderr, "session reconciler: cleaned dead runtime session %s (pinned: bead %s kept open for restart)\n", name, b.ID) //nolint:errcheck
+			cleaned++
+			continue
+		}
 		fmt.Fprintf(stderr, "session reconciler: cleaned dead runtime session %s\n", name) //nolint:errcheck
 		// Close the bead so its `alias` metadata (and session_name) is
 		// released. Otherwise the slot stays claimed by a dead session
@@ -1990,6 +2007,14 @@ func cleanupDeadRuntimeSessionCorpses(
 		cleaned++
 	}
 	return cleaned
+}
+
+// keepSessionBeadOpenOnRuntimeDeath reports whether a session bead whose
+// runtime was confirmed dead must stay open for the reconciler to restart,
+// instead of being closed as "dead-runtime". True only for manual beads the
+// operator pinned (pin_awake=true); everything else keeps the #2437 close.
+func keepSessionBeadOpenOnRuntimeDeath(b beads.Bead) bool {
+	return isManualSessionBead(b) && sessionPinnedAwake(b)
 }
 
 // reapRuntimesBoundToClosedBeads stops live runtime sessions whose

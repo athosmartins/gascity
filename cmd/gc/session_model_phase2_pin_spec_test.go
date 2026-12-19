@@ -587,3 +587,85 @@ func startPhase2PinControllerSocket(t *testing.T, cityDir string) {
 		}
 	})
 }
+
+// ga-4gg4a72 acceptance (unit-level): a pinned manual crew whose tmux was
+// killed (18/12 03:56 mass kill) is reaped by the dead-runtime sweep, and the
+// very next reconcile tick wakes the SAME bead again on the SAME conversation.
+// Before the fix the sweep closed the bead ("dead-runtime") and nothing ever
+// reopened it; with the pin dropped (control) it must still be closed (#2437).
+func TestPhase2PinnedManualCrewSurvivesRuntimeDeathAndWakes(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		pin        string
+		wantReopen bool
+	}{
+		{name: "pinned crew comes back", pin: "true", wantReopen: true},
+		{name: "unpinned manual session stays closed", pin: "", wantReopen: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := newReconcilerTestEnv()
+			env.cfg = &config.City{
+				Workspace: config.Workspace{Name: "test-city"},
+				Agents: []config.Agent{{
+					Name:              "crew",
+					StartCommand:      "true",
+					MaxActiveSessions: intPtr(2),
+				}},
+			}
+			const sessionName = "crew-gawisp1"
+			const conversation = "b52e67cb-4617-4032-8af5-f69bfab8bc9e"
+			session := env.createSessionBead(sessionName, "crew")
+			meta := map[string]string{
+				"session_origin": "manual",
+				"state":          "active",
+				"session_key":    conversation,
+				"last_woke_at":   env.clk.Now().UTC().Add(-time.Hour).Format(time.RFC3339),
+			}
+			if tc.pin != "" {
+				meta["pin_awake"] = tc.pin
+			}
+			env.setSessionMetadata(&session, meta)
+
+			// The tmux pane is still listed but its process is gone.
+			dead := newDeadRuntimeArtifactProvider()
+			dead.visible[sessionName] = true
+			dead.dead[sessionName] = true
+			var sweepErr bytes.Buffer
+			cleanupDeadRuntimeSessionCorpses(env.store, nil, nil, newSessionBeadSnapshot([]beads.Bead{session}), nil, dead, env.clk, &sweepErr)
+
+			got, err := env.store.Get(session.ID)
+			if err != nil {
+				t.Fatalf("Get after sweep: %v", err)
+			}
+			if reopened := got.Status != "closed"; reopened != tc.wantReopen {
+				t.Fatalf("after sweep status=%q, want open=%v; sweep log=%q", got.Status, tc.wantReopen, sweepErr.String())
+			}
+			if !tc.wantReopen {
+				return
+			}
+
+			// Next tick: the runtime is gone from the provider; the pin must wake it.
+			env.addDesired(sessionName, "crew", false)
+			woken := env.reconcile([]beads.Bead{got})
+			if woken != 1 {
+				t.Fatalf("woken = %d, want the pinned crew to be restarted; stderr=%q", woken, env.stderr.String())
+			}
+			if !env.sp.IsRunning(sessionName) {
+				t.Fatalf("crew %q not running after the reconcile tick", sessionName)
+			}
+			after, err := env.store.Get(session.ID)
+			if err != nil {
+				t.Fatalf("Get after reconcile: %v", err)
+			}
+			if after.Status == "closed" {
+				t.Fatalf("bead closed after reconcile (close_reason=%q)", after.Metadata["close_reason"])
+			}
+			if got := after.Metadata["continuation_reset_pending"]; got == "true" {
+				t.Fatalf("continuation_reset_pending=true: the crew would restart a blank conversation instead of --resume %s", conversation)
+			}
+			if got := after.Metadata["session_key"]; got != conversation {
+				t.Fatalf("session_key = %q, want conversation %q preserved for --resume", got, conversation)
+			}
+		})
+	}
+}
