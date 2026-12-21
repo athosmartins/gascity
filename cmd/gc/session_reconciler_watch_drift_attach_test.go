@@ -96,7 +96,7 @@ func TestAttachedSessionConfigDriftAcceptedInPlaceOnWatchReload(t *testing.T) {
 	// before the reconciler when configChanged and the reload is not --soft).
 	res := acceptConfigDriftForProtectedSessions(
 		sessionFrontDoor(env.store), env.desiredState, reloadSnapshot(t, env.store),
-		env.sp, env.dt, "", env.cfg, env.clk, &env.stderr,
+		env.sp, env.dt, configDriftAttachedProbe(env.sp, "", env.store, env.cfg), env.clk, &env.stderr,
 	)
 	if res.Updated != 1 {
 		t.Fatalf("attached session drift must be accepted in place; updated=%d stderr=%s", res.Updated, env.stderr.String())
@@ -179,7 +179,7 @@ func TestIdleUnpinnedAlwaysNamedSessionNotDisruptedOnConfigChangedTick(t *testin
 	// Phase 1: config-changed tick → protected-drift acceptance pass.
 	res := acceptConfigDriftForProtectedSessions(
 		sessionFrontDoor(env.store), env.desiredState, reloadSnapshot(t, env.store),
-		env.sp, env.dt, "", env.cfg, env.clk, &env.stderr,
+		env.sp, env.dt, configDriftAttachedProbe(env.sp, "", env.store, env.cfg), env.clk, &env.stderr,
 	)
 	if res.Updated != 1 {
 		t.Fatalf("idle unpinned always-named session drift must be accepted in place (mode=always clause); updated=%d stderr=%s", res.Updated, env.stderr.String())
@@ -257,7 +257,7 @@ func TestIdleSessionConfigDriftNotAcceptedAndStillDrains(t *testing.T) {
 
 	res := acceptConfigDriftForProtectedSessions(
 		sessionFrontDoor(env.store), env.desiredState, reloadSnapshot(t, env.store),
-		env.sp, env.dt, "", env.cfg, env.clk, &env.stderr,
+		env.sp, env.dt, configDriftAttachedProbe(env.sp, "", env.store, env.cfg), env.clk, &env.stderr,
 	)
 	if res.Updated != 0 {
 		t.Fatalf("idle session drift must NOT be accepted in place; updated=%d", res.Updated)

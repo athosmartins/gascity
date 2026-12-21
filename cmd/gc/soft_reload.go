@@ -6,9 +6,7 @@ import (
 	"io"
 	"strings"
 
-	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/clock"
-	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/runtime"
 	"github.com/gastownhall/gascity/internal/session"
 )
@@ -104,17 +102,12 @@ func acceptConfigDriftForProtectedSessions(
 	sessionBeads *sessionBeadSnapshot,
 	sp runtime.Provider,
 	dt *drainTracker,
-	cityPath string,
-	cfg *config.City,
+	attached func(id, name string) bool,
 	clk clock.Clock,
 	stderr io.Writer,
 ) softReloadAcceptanceResult {
-	var store beads.Store
-	if sessFront.Backed() {
-		store = sessFront.Store().Store
-	}
 	protected := func(info session.Info, name string) bool {
-		return sessionProtectedFromConfigDrift(info, sp, cityPath, store, cfg, name, clk)
+		return sessionProtectedFromConfigDrift(info, sp, attached, name, clk)
 	}
 	return acceptConfigDrift("config reload", protected, sessFront, desired, sessionBeads, sp, dt, stderr)
 }
@@ -132,19 +125,16 @@ func sessionIsAlwaysOnNamed(info session.Info) bool {
 func sessionProtectedFromConfigDrift(
 	info session.Info,
 	sp runtime.Provider,
-	cityPath string,
-	store beads.Store,
-	cfg *config.City,
+	attached func(id, name string) bool,
 	name string,
 	clk clock.Clock,
 ) bool {
 	if sessionIsAlwaysOnNamed(info) {
 		return true
 	}
-	// vazio → not attached; falhou/ilegível → not accepted on that ground (a
-	// positive answer counts even with an error). The checks below still apply,
-	// and if none does the reconciler's own probe decides what happens.
-	if attached, _ := sessionAttachedForConfigDrift(info.ID, sp, cityPath, store, cfg, name); attached {
+	// An unreadable attach state reads as not attached; see
+	// configDriftAttachedProbe.
+	if attached(info.ID, name) {
 		return true
 	}
 	// vazio → no pending interaction; falhou/ilegível → read as none, so not
