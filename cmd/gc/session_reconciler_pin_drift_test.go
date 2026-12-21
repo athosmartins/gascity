@@ -180,7 +180,7 @@ func TestPinnedSessionConfigDriftAcceptedInPlaceOnWatchReload(t *testing.T) {
 
 		res := acceptConfigDriftForProtectedSessions(
 			sessionFrontDoor(env.store), env.desiredState, reloadSnapshot(t, env.store),
-			env.sp, env.dt, configDriftAttachedProbe(env.sp, "", env.store, env.cfg), env.clk, &env.stderr,
+			env.sp, env.dt, env.cfg, configDriftAttachedProbe(env.sp, "", env.store, env.cfg), env.clk, &env.stderr,
 		)
 
 		if res.Updated != tc.want {
