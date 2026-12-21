@@ -3403,11 +3403,23 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 						// is inert and the restart would cut a live
 						// conversation. A creating session keeps the normal
 						// path so a stuck start is still recycled.
-						// vazio → not scripts-only; falhou/ilegível → same,
-						// normal path.
+						// vazio → no stored breakdown, not scripts-only, normal
+						// path; falhou/ilegível → same for the stored breakdown.
 						if cfgAgent.EffectiveWakeMode() == "resume" && stateBeforeHeal != sessionpkg.StateCreating &&
 							!sessionIsGateReviewerTemplate(infoByID[id], cfg) &&
 							runtime.ConfigDriftIsCopyEntryContentOnly(infoByID[id].CoreHashBreakdown, agentCfg, runtime.ScriptsCopyRelDst) {
+							// vazio → an empty probed hash is a failed read (an
+							// empty tree still hashes); falhou/ilegível → keep the
+							// stored baseline, drain nothing, report it.
+							if copyEntryContentUnreadable(agentCfg, runtime.ScriptsCopyRelDst) {
+								fmt.Fprintf(stderr, "config-drift %s: cannot read %s; baseline kept, session not drained\n", name, runtime.ScriptsCopyRelDst) //nolint:errcheck
+								if trace != nil {
+									trace.RecordDecision(TraceSiteReconcilerConfigDrift, TraceReasonConfigDrift, TraceOutcomeDeferredActive, tp.TemplateName, name, configDriftTracePayload(storedHash, currentHash, driftedFields, traceRecordPayload{
+										"active_reason": "resume_scripts_unreadable",
+									}))
+								}
+								continue
+							}
 							// vazio → n/a, this is a write; falhou → the stale
 							// hash stays, nothing is restarted, and the next tick
 							// retries.

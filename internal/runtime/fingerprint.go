@@ -547,7 +547,9 @@ const ScriptsCopyRelDst = ".gc/scripts"
 // stored breakdown and current is the content hash of the probed CopyFiles entry
 // at relDst. Any other drifted field, any entry added, removed or changed, and
 // any stored breakdown that is empty, legacy or unreadable answers false. It
-// changes no fingerprint input, so no stored hash is invalidated.
+// changes no fingerprint input, so no stored hash is invalidated. A current
+// entry with an empty hash (failed read) still counts as a content change; a
+// caller that writes on a true answer must rule that out.
 func ConfigDriftIsCopyEntryContentOnly(storedJSON string, current Config, relDst string) bool {
 	storedFields, storedCopy, isV1 := parseStoredBreakdown(storedJSON)
 	if !isV1 || len(storedFields) == 0 {

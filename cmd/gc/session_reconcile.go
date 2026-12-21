@@ -232,6 +232,17 @@ const staleCreatingStateTimeout = time.Minute
 // would also change rollback behavior.
 const asyncStartDriftExemptionTimeout = 5 * time.Minute
 
+// copyEntryContentUnreadable reports whether the probed entry staged at relDst
+// carries no content hash, which is how a failed read of its source shows.
+func copyEntryContentUnreadable(cfg runtime.Config, relDst string) bool {
+	for _, e := range cfg.CopyFiles {
+		if e.RelDst == relDst && e.Probed && e.ContentHash == "" {
+			return true
+		}
+	}
+	return false
+}
+
 // withinAsyncStartDriftWindow reports whether a session started recently enough
 // that a config-drift drain would kill a worker that has had no time to claim
 // work. A session still creating when the tick began is measured from
