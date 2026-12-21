@@ -955,7 +955,7 @@ func (m *Manager) createStarted(ctx context.Context, spec CreateOptions) (Info, 
 
 		sessName := explicitName
 		if sessName == "" {
-			sessName = sessionNameFor(b.ID)
+			sessName = m.autoSessionName(template, b.ID)
 			if err := m.store.SetMetadata(b.ID, "session_name", sessName); err != nil {
 				_ = m.store.Close(b.ID)
 				return fmt.Errorf("storing session name: %w", err)
@@ -1193,7 +1193,7 @@ func (m *Manager) createBeadOnly(spec CreateOptions) (Info, error) {
 
 		sessName := explicitName
 		if sessName == "" {
-			sessName = sessionNameFor(b.ID)
+			sessName = m.autoSessionName(template, b.ID)
 			if err := m.store.SetMetadata(b.ID, "session_name", sessName); err != nil {
 				_ = m.store.Close(b.ID)
 				return fmt.Errorf("storing session name: %w", err)
@@ -2158,6 +2158,41 @@ func (m *Manager) PersistInvocationUsageCursor(id, cursor string) error {
 // Uses the "s-" prefix to avoid collision with agent sessions.
 func sessionNameFor(beadID string) string {
 	return "s-" + strings.ReplaceAll(beadID, "/", "--")
+}
+
+// autoSessionName picks the runtime session_name for a session created without
+// an explicit name. It prefers a human-readable, role-derived name
+// ("<role>-<beadID-tail>", ga-v53r) so `tmux ls` is legible, and falls back to
+// the legacy "s-<beadID>" form when no readable base can be derived or the
+// readable name is already taken by another live session. The bead-ID tail
+// keeps the readable name unique per bead.
+func (m *Manager) autoSessionName(template, beadID string) string {
+	readable, ok := ReadableAutoSessionName(template, beadID)
+	if !ok {
+		return sessionNameFor(beadID)
+	}
+	if m != nil && m.store != nil {
+		// vazio → the readable name is free, use it; falhou/ilegível (store read
+		// error) → still use it, and say so in the log; ocupado (ErrSessionNameExists)
+		// → the guaranteed-unique legacy form.
+		//
+		// ga-grgi631: "could not read the store" is NOT "the name is taken". The
+		// hybrid session provider picks the host by NAME (remote_match, e.g.
+		// "-remote-"), and the legacy "s-<beadID>" form carries no role: a
+		// remote-only reviewer whose uniqueness read failed (Dolt timing out right
+		// after a reboot) was named "s-ga-wisp-…", kept on the mini's tmux and
+		// refused there, for ~1 h. The readable name is built from the bead's own
+		// unique id, so a read error cannot make it collide with another bead.
+		if err := ensureSessionNameAvailableForSelf(m.store, readable, beadID); err != nil {
+			if errors.Is(err, ErrSessionNameExists) {
+				// Extremely unlikely (the bead-ID tail makes the name unique), but
+				// never risk a collision: fall back to the guaranteed-unique form.
+				return sessionNameFor(beadID)
+			}
+			log.Printf("session: autoSessionName(%q, %q): could not check whether %q is free (%v); keeping the readable name so the role stays in the name", template, beadID, readable, err)
+		}
+	}
+	return readable
 }
 
 // BuildResumeCommand constructs the resume command from stored session info.
