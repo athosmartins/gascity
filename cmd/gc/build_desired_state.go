@@ -7,6 +7,7 @@ import (
 	"log"
 	"path/filepath"
 	"runtime/debug"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -2005,6 +2006,12 @@ func defaultScaleCheckTargetForAgent(
 	return target
 }
 
+// isPoolDemandInFlightLabel reports a funnel label stamped on a source bead
+// while a builder is already on it.
+func isPoolDemandInFlightLabel(label string) bool {
+	return label == "story:in-flight" || label == "pilot:dispatched"
+}
+
 // defaultScaleCheckCounts reports ready, unassigned, routed work as fresh
 // generic pool demand. Assigned beads are handled by assigned-work collection
 // and named-session demand so they are intentionally excluded here. It has no
@@ -2113,6 +2120,11 @@ func defaultScaleCheckCountsAndDemand(cfg *config.City, targets []defaultScaleCh
 			}
 		}
 		for _, b := range ready {
+			// A source bead the Pilot already dispatched is being worked:
+			// counting it would spawn a second seat for the same story.
+			if slices.ContainsFunc(b.Labels, isPoolDemandInFlightLabel) {
+				continue
+			}
 			// AGREEMENT: count only rows a T-worker's own query would serve it.
 			// A routed epic, a bead on a dispatch hold, or a slot-suffixed route
 			// is not capacity demand — it is a seat that spawns, reads empty and

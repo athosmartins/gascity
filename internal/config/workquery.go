@@ -170,8 +170,10 @@ func jqMeta(key string) string {
 	return `(.metadata["` + key + `"] // "")`
 }
 
-// PoolDemandServeRules names, in Go, exactly what the generated Tier-3
-// pool-demand query will and will not serve a worker for a template.
+// PoolDemandServeRules names, in Go, what the generated Tier-3 pool-demand
+// query will and will not serve a worker for a template. The park vetoes a bd
+// flag cannot express are not fields here: they live in pool_demand_veto.go,
+// which VetoesBead and the query's jq stage both read.
 //
 // It exists because the CONTROLLER has to answer the same question — "would a
 // T-worker be served this row?" — before it counts the row as capacity demand,
@@ -190,7 +192,9 @@ type PoolDemandServeRules struct {
 	// ExcludeTypes mirrors --exclude-type: issue types the tier never serves.
 	ExcludeTypes []string
 	// ExcludeLabels mirrors the repeated --exclude-label flags: the dispatch
-	// holds a worker is deliberately forbidden to claim through.
+	// holds a worker is deliberately forbidden to claim through, plus the
+	// exact park labels (pool_demand_veto.go, which also owns the vetoes a
+	// flag cannot express).
 	ExcludeLabels []string
 }
 
@@ -201,7 +205,7 @@ func PoolDemandServeRulesForQuery() PoolDemandServeRules {
 	return PoolDemandServeRules{
 		RequireUnassigned: true,
 		ExcludeTypes:      []string{"epic"},
-		ExcludeLabels:     append([]string(nil), beadmeta.DispatchHoldLabels...),
+		ExcludeLabels:     append(append([]string(nil), beadmeta.DispatchHoldLabels...), poolDemandVetoLabels...),
 	}
 }
 
@@ -364,13 +368,15 @@ func poolDemandFirstRowFunctionScript(topo QueryTopology) string {
 		`target="$1"; ` +
 		`[ -z "$target" ] && return 1; ` +
 		`r=$(` + routedReadyTierCommand(topo) + `)` + readyReaderFailurePropagation(fed) + `; ` +
+		poolDemandVetoShell("r", "r", 20) +
 		preferExecutablePoolDemandScript() +
 		`[ -n "$r" ] && [ "$r" != "[]" ] && printf "%s" "$r" && exit 0; ` +
-		`legacy_candidates=$(` + bdReadyPoolDemandMigrationShell("--limit=20", topo) + readyReaderStderrSink(fed) + `)` + readyReaderFailurePropagation(fed) + `; ` +
-		`r=$(printf "%s" "$legacy_candidates" | ` + poolDemandMigrationFilterJQ(1) + ` 2>/dev/null); ` +
+		`legacy_candidates=$(` + bdReadyPoolDemandMigrationShell("--limit=0", topo) + readyReaderStderrSink(fed) + `)` + readyReaderFailurePropagation(fed) + `; ` +
+		`r=$(printf "%s" "$legacy_candidates" | ` + poolDemandMigrationFilterJQ(0) + ` 2>/dev/null); ` +
+		poolDemandVetoShell("r", "r", 1) +
 		`[ -n "$r" ] && [ "$r" != "[]" ] && printf "%s" "$r" && exit 0; ` +
-		`legacy_ephemeral_candidates=$(` + legacyEphemeralPoolDemandShell(20, topo, true) + `); ` +
-		`r=$(printf "%s" "$legacy_ephemeral_candidates" | jq '.[0:1]' 2>/dev/null); ` +
+		`legacy_ephemeral_candidates=$(` + legacyEphemeralPoolDemandShell(0, topo, true) + `); ` +
+		poolDemandVetoShell("r", "legacy_ephemeral_candidates", 1) +
 		`[ -n "$r" ] && [ "$r" != "[]" ] && printf "%s" "$r" && exit 0; ` +
 		`return 1; ` +
 		`}; `
@@ -380,8 +386,9 @@ func poolDemandFirstRowFunctionScript(topo QueryTopology) string {
 // launch fallbacks, but moves them behind executable routed work in the same
 // ready result. The claim hook consumes candidates in order; without this
 // preference an older root can be returned forever while its ready child waits
-// behind it. A malformed reader payload is preserved for the hook's existing
-// fail-open handling rather than being converted into false-empty demand.
+// behind it. A reorder that fails keeps the rows as they were. A payload jq
+// cannot read at all never gets here: poolDemandVetoShell, which runs first,
+// has already failed the query.
 func preferExecutablePoolDemandScript() string {
 	predicate := graphWorkflowAnchorJQPredicate()
 	preferJQ := `[.[] | select((` + predicate + `) | not)] + [.[] | select(` + predicate + `)]`
@@ -406,7 +413,9 @@ func routedReadyTierCommand(topo QueryTopology) string {
 	// routed work behind it to fall through to instead of idle-exiting; the
 	// hook layer (filterUnreadyHookCandidates) strips the blocked head from
 	// the result.
-	return bdReadyPoolDemandShell("--limit=20", topo) + readyReaderStderrSink(topo.FederatedReady)
+	// The whole population is read: poolDemandLabelFilterJQ drops parked rows
+	// first and only then keeps the 20-row window.
+	return bdReadyPoolDemandShell("--limit=0", topo) + readyReaderStderrSink(topo.FederatedReady)
 }
 
 // poolDemandCountShell emits the reconciler count-form for target: it counts
@@ -425,9 +434,12 @@ func routedReadyTierCommand(topo QueryTopology) string {
 func poolDemandCountShell(target string, topo QueryTopology) string {
 	script := `target="$1"; ` +
 		`ready_json=$(` + bdReadyPoolDemandShell("--limit 0", topo) + `) || exit $?; ` +
+		poolDemandVetoShell("ready_json", "ready_json", 0) +
 		`legacy_candidates=$(` + bdReadyPoolDemandMigrationShell("--limit 0", topo) + `) || exit $?; ` +
 		`legacy_json=$(printf "%s" "$legacy_candidates" | ` + poolDemandMigrationFilterJQ(0) + `) || exit $?; ` +
+		poolDemandVetoShell("legacy_json", "legacy_json", 0) +
 		`legacy_ephemeral_json=$(` + legacyEphemeralPoolDemandShell(0, topo, false) + `); ` +
+		poolDemandVetoShell("legacy_ephemeral_json", "legacy_ephemeral_json", 0) +
 		`printf "%s\n%s\n%s\n" "$ready_json" "$legacy_json" "$legacy_ephemeral_json" | jq -s "(add // []) | unique_by(.id) | length"`
 	return shellquote.Join([]string{"sh", "-c", script, "--", target})
 }
@@ -892,7 +904,7 @@ func assignedGraphWorkflowAnchorReadyFunctionScript(topo QueryTopology) string {
 	readyCommand := readyReaderCommand(fed) + bdReadyIncludeEphemeralArg(topo.includeEphemeralReady()) +
 		` --metadata-field "` + beadmeta.RootBeadIDMetadataKey + `=$graph_anchor_id"` +
 		` --metadata-field "` + beadmeta.RoutedToMetadataKey + `=$target"` +
-		PoolDemandServeRulesForQuery().ShellArgs() + ` --json --sort oldest --limit=20` +
+		PoolDemandServeRulesForQuery().ShellArgs() + ` --json --sort oldest --limit=0` +
 		readyReaderStderrSink(fed)
 	return `probe_assigned_graph_anchor_ready() { ` +
 		`target="$1"; ` +
@@ -901,6 +913,7 @@ func assignedGraphWorkflowAnchorReadyFunctionScript(topo QueryTopology) string {
 		`graph_anchor_id=$(printf "%s" "$gc_assigned_workflow_anchor_json" | jq -r ".[0].id // empty" 2>/dev/null); ` +
 		`[ -z "$graph_anchor_id" ] && return 1; ` +
 		`r=$(` + readyCommand + `)` + readyReaderFailurePropagation(fed) + `; ` +
+		poolDemandVetoShell("r", "r", 20) +
 		`[ -n "$r" ] && [ "$r" != "[]" ] && printf "%s" "$r" && exit 0; ` +
 		`return 1; ` +
 		`}; `
