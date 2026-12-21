@@ -2426,15 +2426,29 @@ func (cr *CityRuntime) applyProtectedConfigDriftAcceptance(
 	desired map[string]TemplateParams,
 	sessionBeads *sessionBeadSnapshot,
 ) {
+	store := cr.sessionsBeadStore().Store
 	result := acceptConfigDriftForProtectedSessions(
-		sessionFrontDoor(cr.sessionsBeadStore().Store), desired, sessionBeads, cr.sp,
-		cr.sessionDrains, cr.cityPath, cr.cfg, clock.Real{}, cr.stderr,
+		sessionFrontDoor(store), desired, sessionBeads, cr.sp, cr.sessionDrains,
+		configDriftAttachedProbe(cr.sp, cr.cityPath, store, cr.cfg), clock.Real{}, cr.stderr,
 	)
 	if result.Updated > 0 {
 		fmt.Fprintf(cr.stdout, "%s: config reload: accepted drift in place on %d protected session(s)\n", cr.logPrefix, result.Updated) //nolint:errcheck // best-effort stdout
 	}
 	if result.Failed > 0 {
 		fmt.Fprintf(cr.stderr, "%s: warning: config reload: failed to accept config drift on %d protected session(s) (%s); they may still drain\n", cr.logPrefix, result.Failed, formatSoftReloadFailedSessions(result.FailedSessions)) //nolint:errcheck // best-effort stderr
+	}
+}
+
+// configDriftAttachedProbe builds the attachment check the protected-drift pass
+// consults. It is built here because soft_reload.go holds no raw store.
+func configDriftAttachedProbe(sp runtime.Provider, cityPath string, store beads.Store, cfg *config.City) func(id, name string) bool {
+	return func(id, name string) bool {
+		// vazio → not attached; falhou/ilegível → not accepted on that ground (a
+		// positive answer counts even with an error). The pass's other checks
+		// still apply, and if none does the reconciler's own probe decides what
+		// happens.
+		attached, _ := sessionAttachedForConfigDrift(id, sp, cityPath, store, cfg, name)
+		return attached
 	}
 }
 
