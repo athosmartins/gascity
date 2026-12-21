@@ -61,6 +61,8 @@ func storeHasPendingVerdictBead(store beads.Store) (bool, error) {
 	if store == nil {
 		return false, nil
 	}
+	// vazio → no pending verdict here; falhou/ilegível → error, and the caller
+	// does not drain.
 	items, err := store.List(beads.ListQuery{
 		Label:    qualityGateVerdictTypeLabel,
 		TierMode: beads.TierBoth,
