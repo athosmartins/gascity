@@ -214,7 +214,7 @@ func reusablePoolSessionInfo(bp *agentBuildParams, cfgAgent *config.Agent, templ
 	if strings.TrimSpace(info.MetadataState) == string(session.StateDraining) {
 		return false
 	}
-	if info.MetadataState == "asleep" {
+	if info.MetadataState == "asleep" && !reusableAsleepCityStopPoolInfo(bp, cfgAgent, template, info, used) {
 		// A one_shot pool's own exit is expected completion, not a crash to
 		// avoid resuming: nothing closes its bead (the reconciler does not
 		// actually implement the "closes orphaned asleep beads" behavior this
@@ -264,6 +264,45 @@ func reusablePoolSessionInfo(bp *agentBuildParams, cfgAgent *config.Agent, templ
 	return resolvedSessionTemplateInfo(info, reuseTemplateConfig(bp)) == template
 }
 
+// reusableAsleepCityStopPoolInfo reports whether an ASLEEP pool session may be
+// reused instead of planning a fresh one: only one put to sleep by `gc stop`
+// (sleep_reason=city-stop) of a template with min_active_sessions>0, and only
+// while the sessions already taken for this template this tick are fewer than
+// the minimum. That is the set ComputeAwakeSet revives with the "min-active"
+// reason (cityStopPoolBeads), so the session is both desired and woken, never
+// desired-but-cold.
+//
+// Without this the reboot planned a fresh session next to the asleep one, the
+// asleep one fell out of desiredState and was swept as "no assigned work", and
+// the conversation armed on it was orphaned (ga-esorlre.6).
+//
+// vazio → no sleep_reason, minimum 0 or no snapshot: not reused, as before;
+// falhou/ilegível → any other sleep_reason value: not reused, as before.
+func reusableAsleepCityStopPoolInfo(bp *agentBuildParams, cfgAgent *config.Agent, template string, info session.Info, used map[string]bool) bool {
+	if bp == nil || bp.sessionBeads == nil || cfgAgent == nil {
+		return false
+	}
+	if !isCityStopPoolInfoOfMinActiveAgent(cfgAgent, info) {
+		return false
+	}
+	taken := 0
+	// vazio → no open session in the snapshot, nothing taken; falhou → n/a, the
+	// snapshot is already in memory
+	for _, other := range bp.sessionBeads.OpenInfos() {
+		if other.ID != info.ID && used[other.ID] && resolvedSessionTemplateInfo(other, reuseTemplateConfig(bp)) == template {
+			taken++
+		}
+	}
+	return taken < cfgAgent.EffectiveMinActiveSessions()
+}
+
+// isCityStopPoolInfoOfMinActiveAgent reports a session parked by `gc stop` on an
+// agent that keeps a minimum of active sessions.
+func isCityStopPoolInfoOfMinActiveAgent(cfgAgent *config.Agent, info session.Info) bool {
+	return strings.TrimSpace(info.SleepReason) == string(session.SleepReasonCityStop) &&
+		cfgAgent.EffectiveMinActiveSessions() > 0
+}
+
 // reusablePoolSessionInfos is the session.Info sibling of reusablePoolSessionBeads.
 func reusablePoolSessionInfos(bp *agentBuildParams, cfgAgent *config.Agent, template string, used map[string]bool) []session.Info {
 	if bp == nil || bp.sessionBeads == nil {
@@ -276,6 +315,14 @@ func reusablePoolSessionInfos(bp *agentBuildParams, cfgAgent *config.Agent, temp
 		}
 	}
 	sortSessionInfosByCreatedAtThenID(candidates)
+	// A live session is taken before an asleep city-stop one: ComputeAwakeSet
+	// only revives the asleep ones for the deficit the live ones leave.
+	parked := func(info session.Info) bool {
+		return info.MetadataState == "asleep" && isCityStopPoolInfoOfMinActiveAgent(cfgAgent, info)
+	}
+	sort.SliceStable(candidates, func(i, j int) bool {
+		return !parked(candidates[i]) && parked(candidates[j])
+	})
 	return candidates
 }
 
