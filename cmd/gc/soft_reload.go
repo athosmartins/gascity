@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/gastownhall/gascity/internal/clock"
+	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/runtime"
 	"github.com/gastownhall/gascity/internal/session"
 )
@@ -93,8 +94,9 @@ func acceptConfigDriftAcrossSessions(
 
 // acceptConfigDriftForProtectedSessions is the config-watch and plain
 // `gc reload` counterpart of acceptConfigDriftAcrossSessions: it accepts drift
-// in place only for sessions sessionProtectedFromConfigDrift reports, so a
-// config edit cannot drain, re-prime or restart them. Every other session is
+// in place only for sessions sessionProtectedFromConfigDrift reports and for
+// interactive crew (sessionInteractiveCrewForDriftAcceptance), so a config edit
+// cannot drain, re-prime or restart them. Every other session is
 // left for the reconciler to handle on the same tick.
 func acceptConfigDriftForProtectedSessions(
 	sessFront *session.Store,
@@ -102,12 +104,20 @@ func acceptConfigDriftForProtectedSessions(
 	sessionBeads *sessionBeadSnapshot,
 	sp runtime.Provider,
 	dt *drainTracker,
+	cfg *config.City,
 	attached func(id, name string) bool,
 	clk clock.Clock,
 	stderr io.Writer,
 ) softReloadAcceptanceResult {
 	protected := func(info session.Info, name string) bool {
-		return sessionProtectedFromConfigDrift(info, sp, attached, name, clk)
+		if sessionProtectedFromConfigDrift(info, sp, attached, name, clk) {
+			return true
+		}
+		// ga-fsm94q1: no probe sees Remote Control. A pure predicate over the
+		// desired entry, so it holds when the attach probe errors or reads idle.
+		// vazio → zero TemplateParams: no command, not protected; falhou → n/a (map read)
+		tp := desired[name]
+		return sessionInteractiveCrewForDriftAcceptance(info, cfg, tp, sessionCoreConfigForHashInfo(tp, info))
 	}
 	return acceptConfigDrift("config reload", protected, sessFront, desired, sessionBeads, sp, dt, stderr)
 }

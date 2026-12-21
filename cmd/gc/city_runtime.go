@@ -2428,7 +2428,7 @@ func (cr *CityRuntime) applyProtectedConfigDriftAcceptance(
 ) {
 	store := cr.sessionsBeadStore().Store
 	result := acceptConfigDriftForProtectedSessions(
-		sessionFrontDoor(store), desired, sessionBeads, cr.sp, cr.sessionDrains,
+		sessionFrontDoor(store), desired, sessionBeads, cr.sp, cr.sessionDrains, cr.cfg,
 		configDriftAttachedProbe(cr.sp, cr.cityPath, store, cr.cfg), clock.Real{}, cr.stderr,
 	)
 	if result.Updated > 0 {
