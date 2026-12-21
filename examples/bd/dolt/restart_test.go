@@ -294,14 +294,14 @@ func TestRestartRejectsRemoteHostWithDiagnostic(t *testing.T) {
 }
 
 // installHoldHelperForRestart copies the real dolt-hold.sh next to the fake
-// gc-beads-bd, the way the materialized bd pack ships it.
+// gc-beads-bd written by writeFakeBeadsBDForRestart.
 func installHoldHelperForRestart(t *testing.T, cityPath, root string) {
 	t.Helper()
 	src, err := os.ReadFile(filepath.Join(root, "..", "assets", "scripts", "dolt-hold.sh"))
 	if err != nil {
 		t.Fatalf("read dolt-hold.sh: %v", err)
 	}
-	dst := filepath.Join(cityPath, ".gc", "system", "packs", "bd", "assets", "scripts", "dolt-hold.sh")
+	dst := filepath.Join(cityPath, ".gc", "scripts", "dolt-hold.sh")
 	if err := os.WriteFile(dst, src, 0o644); err != nil {
 		t.Fatalf("write dolt-hold.sh: %v", err)
 	}
