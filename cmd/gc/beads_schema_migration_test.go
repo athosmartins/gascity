@@ -1404,6 +1404,11 @@ func TestSchemaProbeRunnerNoRecoveryNeverRecoversTheManagedServer(t *testing.T) 
 		return nil
 	}
 	bdCommandRetrySleep = func(time.Duration) {}
+	// The reactive recover path has a per-city cooldown (ga-a1xsn); the control
+	// call of each scope below needs its own recovery.
+	origCooldown := recoverManagedBDCommandCooldown
+	t.Cleanup(func() { recoverManagedBDCommandCooldown = origCooldown })
+	recoverManagedBDCommandCooldown = func() time.Duration { return 0 }
 
 	cityPath := t.TempDir()
 	rigPath := filepath.Join(cityPath, "rigs", "frontend")

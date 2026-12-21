@@ -297,7 +297,7 @@ func TestRestartRejectsRemoteHostWithDiagnostic(t *testing.T) {
 // gc-beads-bd, the way the materialized bd pack ships it.
 func installHoldHelperForRestart(t *testing.T, cityPath, root string) {
 	t.Helper()
-	src, err := os.ReadFile(filepath.Join(root, "..", "bd", "assets", "scripts", "dolt-hold.sh"))
+	src, err := os.ReadFile(filepath.Join(root, "..", "assets", "scripts", "dolt-hold.sh"))
 	if err != nil {
 		t.Fatalf("read dolt-hold.sh: %v", err)
 	}
