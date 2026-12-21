@@ -5,6 +5,8 @@ import (
 	"time"
 
 	"github.com/gastownhall/gascity/internal/config"
+	"github.com/gastownhall/gascity/internal/runtime"
+	"github.com/gastownhall/gascity/internal/session"
 )
 
 // These tests cover the single-identity mutex for singleton-crew templates
@@ -203,5 +205,61 @@ func TestBuildAwakeInputMarksSingletonIdentityFromConfig(t *testing.T) {
 				t.Errorf("SingletonIdentity = %v, want %v", got, tc.want)
 			}
 		})
+	}
+}
+
+// An attachment the runtime could not answer is filled in as "attached" to
+// protect that session. It is an assumption, so it must not be the grounds for
+// draining another session that is running.
+func TestSingletonMutex_UnobservableContenderDoesNotDrainRunning(t *testing.T) {
+	result := ComputeAwakeSet(AwakeInput{
+		Agents: []AwakeAgent{{QualifiedName: "rig/crew", SingletonIdentity: true}},
+		SessionBeads: []AwakeSessionBead{
+			{ID: "aaa", SessionName: "rig--crew", Template: "rig/crew", State: "active", Pinned: true},
+			{ID: "bbb", SessionName: "rig--crew--manual", Template: "rig/crew", State: "active", ManualSession: true, Pinned: true},
+		},
+		RunningSessions:   map[string]bool{"rig--crew": true, "rig--crew--manual": true},
+		AttachedSessions:  map[string]bool{"rig--crew--manual": true},
+		AttachmentUnknown: map[string]bool{"rig--crew--manual": true},
+		Now:               now,
+	})
+
+	assertAwake(t, result, "rig--crew")
+	assertAwake(t, result, "rig--crew--manual")
+}
+
+// The same uncertainty must not let a second session start.
+func TestSingletonMutex_UnobservableContenderStillBlocksNewStart(t *testing.T) {
+	result := ComputeAwakeSet(AwakeInput{
+		Agents: []AwakeAgent{{QualifiedName: "rig/crew", SingletonIdentity: true}},
+		SessionBeads: []AwakeSessionBead{
+			{ID: "aaa", SessionName: "rig--crew", Template: "rig/crew", State: "active", Pinned: true},
+			{ID: "bbb", SessionName: "rig--crew--manual", Template: "rig/crew", State: "asleep", ManualSession: true, ContinuationResetPending: true},
+		},
+		RunningSessions:   map[string]bool{"rig--crew": true},
+		AttachedSessions:  map[string]bool{"rig--crew": true},
+		AttachmentUnknown: map[string]bool{"rig--crew": true},
+		Now:               now,
+	})
+
+	assertAwake(t, result, "rig--crew")
+	assertAsleep(t, result, "rig--crew--manual")
+	assertReason(t, result, "rig--crew--manual", "singleton-mutex")
+}
+
+func TestBuildAwakeInputFlagsUnobservableAttachment(t *testing.T) {
+	info := session.Info{ID: "s1", SessionNameMetadata: "rig--crew", Template: "rig/crew", MetadataState: "asleep"}
+	input := buildAwakeInputFromReconciler(
+		&config.City{}, "", []session.Info{info}, nil, nil, nil, nil, nil, nil, nil,
+		[]wakeTarget{{info: info, alive: true}},
+		&startUnavailableLivenessProvider{Fake: runtime.NewFake()},
+		time.Now().UTC(),
+	)
+
+	if !input.AttachedSessions["rig--crew"] {
+		t.Errorf("unobservable session should keep the protective attached assumption")
+	}
+	if !input.AttachmentUnknown["rig--crew"] {
+		t.Errorf("unobservable session should be flagged in AttachmentUnknown")
 	}
 }

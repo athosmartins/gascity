@@ -1,6 +1,7 @@
 package main
 
 import (
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -30,11 +31,14 @@ type AwakeInput struct {
 	WorkSet                  map[string]bool // agent template → work_query found pending work
 	RunningSessions          map[string]bool // session name → tmux exists
 	AttachedSessions         map[string]bool // session name → user attached
-	PendingSessions          map[string]bool // session name → pending interaction
-	ReadyWaitSet             map[string]bool // session bead ID → durable wait is ready
-	ChatIdleTimeout          time.Duration   // global idle timeout for manual/chat sessions (0 = disabled)
-	ManualGracePeriod        time.Duration   // grace period before manual sessions can be idle-slept (0 = disabled)
-	Now                      time.Time
+	// AttachmentUnknown marks sessions whose attachment could not be observed;
+	// for them AttachedSessions holds a protective assumption, not a fact.
+	AttachmentUnknown map[string]bool
+	PendingSessions   map[string]bool // session name → pending interaction
+	ReadyWaitSet      map[string]bool // session bead ID → durable wait is ready
+	ChatIdleTimeout   time.Duration   // global idle timeout for manual/chat sessions (0 = disabled)
+	ManualGracePeriod time.Duration   // grace period before manual sessions can be idle-slept (0 = disabled)
+	Now               time.Time
 }
 
 // AwakeAgent represents an [[agent]] config entry.
@@ -640,6 +644,11 @@ func singletonTemplateSet(agents []AwakeAgent) map[string]bool {
 //  4. NOT pending a continuation reset (avoid keeping the half-reset resume bead)
 //  5. lowest bead ID (stable tie-break)
 //
+// While any contender's attachment is unknown (input.AttachmentUnknown), its
+// "attached" score is only an assumption, so no running bead is demoted on the
+// strength of this tick: only beads that are not running are, which still
+// blocks a second start.
+//
 // pin_awake is deliberately not a preference: a pin keeps ONE session awake, it
 // does not license a second bead for the same identity, and the live canonical
 // session already outranks a reviving duplicate through (1)-(4).
@@ -674,8 +683,14 @@ func applySingletonIdentityMutex(input AwakeInput, result map[string]AwakeDecisi
 				winner = candidate
 			}
 		}
+		unobserved := slices.ContainsFunc(beadsForTemplate, func(b AwakeSessionBead) bool {
+			return input.AttachmentUnknown[b.SessionName]
+		})
 		for _, bead := range beadsForTemplate {
 			if bead.SessionName == winner.SessionName {
+				continue
+			}
+			if unobserved && input.RunningSessions[bead.SessionName] {
 				continue
 			}
 			demoted := result[bead.SessionName]
