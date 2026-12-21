@@ -9861,6 +9861,8 @@ func TestReconcileSessionBeads_LaunchAndLiveDriftRelaunchThenLiveNextTick(t *tes
 
 // A launch-only drift on a named session relaunches in place (Relaunch) rather
 // than the reset-in-place full restart, preserving the warm box.
+// NOTE: on_demand, because a mode=always named session is never disrupted by
+// config drift (see sessionIsAlwaysOnNamed).
 func TestReconcileSessionBeads_LaunchOnlyDriftRelaunchesNamedSession(t *testing.T) {
 	env := newReconcilerTestEnv()
 	env.cfg = &config.City{
@@ -9870,7 +9872,7 @@ func TestReconcileSessionBeads_LaunchOnlyDriftRelaunchesNamedSession(t *testing.
 			StartCommand:      "new-cmd",
 			MaxActiveSessions: intPtr(1),
 		}},
-		NamedSessions: []config.NamedSession{{Template: "worker", Mode: "always"}},
+		NamedSessions: []config.NamedSession{{Template: "worker", Mode: "on_demand"}},
 	}
 	sessionName := config.NamedSessionRuntimeName(env.cfg.Workspace.Name, env.cfg.Workspace, "worker")
 	env.desiredState[sessionName] = TemplateParams{
@@ -9879,7 +9881,7 @@ func TestReconcileSessionBeads_LaunchOnlyDriftRelaunchesNamedSession(t *testing.
 		Alias:                   "worker",
 		Command:                 "new-cmd",
 		ConfiguredNamedIdentity: "worker",
-		ConfiguredNamedMode:     "always",
+		ConfiguredNamedMode:     "on_demand",
 	}
 	if err := env.sp.Start(context.Background(), sessionName, runtime.Config{Command: "new-cmd"}); err != nil {
 		t.Fatalf("Start: %v", err)
@@ -9893,7 +9895,7 @@ func TestReconcileSessionBeads_LaunchOnlyDriftRelaunchesNamedSession(t *testing.
 	env.setSessionMetadata(&session, map[string]string{
 		namedSessionMetadataKey:      "true",
 		namedSessionIdentityMetadata: "worker",
-		namedSessionModeMetadata:     "always",
+		namedSessionModeMetadata:     "on_demand",
 		"session_key":                "warm-conversation",
 		"started_config_hash":        runtime.CoreFingerprint(oldCfg),
 		"started_provision_hash":     runtime.ProvisionFingerprint(oldCfg),
