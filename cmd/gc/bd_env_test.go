@@ -6171,6 +6171,32 @@ func TestInvalidWorkspaceBdBinStillFailsClosed(t *testing.T) {
 // it elapses, independent of the surrounding retry machinery exercised
 // by TestBdCommandRunnerWithManagedRetryGatesConcurrentRecoverCalls
 // below.
+// A cooldown stamp that cannot be opened switches the throttle off: recovery
+// stays allowed, and that is said instead of passing in silence.
+func TestRecoverManagedBDCommandAllowedReportsUnusableStamp(t *testing.T) {
+	var notice strings.Builder
+	origWriter := recoverManagedDoltNoticeWriter
+	recoverManagedDoltNoticeWriter = &notice
+	t.Cleanup(func() { recoverManagedDoltNoticeWriter = origWriter })
+
+	cityPath := t.TempDir()
+	layout, err := resolveManagedDoltRuntimeLayout(cityPath)
+	if err != nil {
+		t.Fatalf("resolveManagedDoltRuntimeLayout() error = %v", err)
+	}
+	// A directory where the stamp file goes makes the open fail.
+	if err := os.MkdirAll(filepath.Join(layout.PackStateDir, recoverManagedBDCommandGateFileName), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	if !recoverManagedBDCommandAllowed(cityPath) {
+		t.Fatal("an unusable stamp must not stop recovery")
+	}
+	if !strings.Contains(notice.String(), "cooldown is off") {
+		t.Fatalf("notice = %q, want it to say the cooldown is off", notice.String())
+	}
+}
+
 func TestRecoverManagedBDCommandAllowedGatesWithinCooldown(t *testing.T) {
 	origNow := recoverManagedBDCommandGateNow
 	origCooldown := recoverManagedBDCommandCooldown

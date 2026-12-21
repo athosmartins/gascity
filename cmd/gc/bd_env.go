@@ -1407,17 +1407,23 @@ func recoverManagedBDCommandAllowed(cityPath string) bool {
 	if readManagedDoltHold(cityPath).Blocks() {
 		return false
 	}
+	// failed (stamp path unresolvable, uncreatable, unopenable or unwritable)
+	// → the throttle is off for this call: allow recovery and say so.
+	failOpen := func(err error) bool {
+		fmt.Fprintf(recoverManagedDoltNoticeWriter, "gc: recovery cooldown is off, its stamp is unusable: %v\n", err) //nolint:errcheck // best-effort notice
+		return true
+	}
 	layout, err := resolveManagedDoltRuntimeLayout(cityPath)
 	if err != nil {
-		return true
+		return failOpen(err)
 	}
 	gatePath := filepath.Join(layout.PackStateDir, recoverManagedBDCommandGateFileName)
 	if err := os.MkdirAll(filepath.Dir(gatePath), 0o755); err != nil {
-		return true
+		return failOpen(err)
 	}
 	f, err := os.OpenFile(gatePath, os.O_CREATE|os.O_RDWR, 0o644)
 	if err != nil {
-		return true
+		return failOpen(err)
 	}
 	locked, lockErr := tryManagedDoltLifecycleLock(f)
 	if lockErr != nil || !locked {
@@ -1435,13 +1441,13 @@ func recoverManagedBDCommandAllowed(cityPath string) bool {
 		}
 	}
 	if _, err := f.Seek(0, io.SeekStart); err != nil {
-		return true
+		return failOpen(err)
 	}
 	if err := f.Truncate(0); err != nil {
-		return true
+		return failOpen(err)
 	}
 	if _, err := f.WriteString(now.Format(time.RFC3339Nano)); err != nil {
-		return true
+		return failOpen(err)
 	}
 	return true
 }
