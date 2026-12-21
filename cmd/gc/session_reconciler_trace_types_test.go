@@ -26,6 +26,7 @@ func TestTraceCodeConstantValues(t *testing.T) {
 		TraceOutcomeDeferredUserHold:    "deferred_user_hold",
 		TraceOutcomeDeferredQuarantine:  "deferred_quarantine",
 		TraceOutcomeDeferredBusy:        "deferred_busy",
+		TraceOutcomeAcceptedProtected:   "accepted_protected",
 	}
 	for got, want := range outcomes {
 		if string(got) != want {

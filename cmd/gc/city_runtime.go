@@ -1451,6 +1451,15 @@ func (cr *CityRuntime) tick(
 		phaseStart = time.Now()
 		sessionBeads = cr.loadSessionBeadSnapshot()
 		recordPhase(TraceSiteSessionSnapshot, "load_session_snapshot.after_soft_reload", phaseStart, traceSessionSnapshotFields(sessionBeads))
+	} else if configChanged {
+		// Config-watch reload or plain `gc reload`: accept drift in place for
+		// protected sessions before the reconciler evaluates it.
+		phaseStart = time.Now()
+		cr.applyProtectedConfigDriftAcceptance(result.State, sessionBeads)
+		recordPhase(TraceSiteConfigReload, "apply_protected_config_drift_acceptance", phaseStart, nil)
+		phaseStart = time.Now()
+		sessionBeads = cr.loadSessionBeadSnapshot()
+		recordPhase(TraceSiteSessionSnapshot, "load_session_snapshot.after_protected_drift_acceptance", phaseStart, traceSessionSnapshotFields(sessionBeads))
 	}
 
 	// Bead-driven reconciliation (requires bead store / drain tracker).
@@ -2406,6 +2415,25 @@ func (cr *CityRuntime) applySoftReloadAcceptance(
 		fmt.Fprintf(cr.stderr, "%s: warning: %s\n", cr.logPrefix, warning) //nolint:errcheck // best-effort stderr
 	}
 	fmt.Fprintf(cr.stdout, "%s: soft reload: accepted config drift on %d session(s)\n", cr.logPrefix, result.Updated) //nolint:errcheck // best-effort stdout
+}
+
+// applyProtectedConfigDriftAcceptance accepts config drift in place for
+// protected sessions on a config-changed tick that is not `gc reload --soft`.
+// Other sessions reconcile normally on the same tick.
+func (cr *CityRuntime) applyProtectedConfigDriftAcceptance(
+	desired map[string]TemplateParams,
+	sessionBeads *sessionBeadSnapshot,
+) {
+	result := acceptConfigDriftForProtectedSessions(
+		sessionFrontDoor(cr.sessionsBeadStore().Store), desired, sessionBeads, cr.sp,
+		cr.sessionDrains, cr.cityPath, cr.cfg, clock.Real{}, cr.stderr,
+	)
+	if result.Updated > 0 {
+		fmt.Fprintf(cr.stdout, "%s: config reload: accepted drift in place on %d protected session(s)\n", cr.logPrefix, result.Updated) //nolint:errcheck // best-effort stdout
+	}
+	if result.Failed > 0 {
+		fmt.Fprintf(cr.stderr, "%s: warning: config reload: failed to accept config drift on %d protected session(s) (%s); they may still drain\n", cr.logPrefix, result.Failed, formatSoftReloadFailedSessions(result.FailedSessions)) //nolint:errcheck // best-effort stderr
+	}
 }
 
 func lockedConfigName(cfg *config.City, cityPath string) string {
