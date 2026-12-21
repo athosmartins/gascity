@@ -1049,7 +1049,9 @@ func readProviderOwnedServerPort(fs fsys.FS, scopeRoot string) (string, bool) {
 	if value, err := strconv.Atoi(port); err != nil || value <= 0 {
 		return "", false
 	}
-	if !contractPortReachable(managedCityHost(), port) {
+	// Only an accepted connection counts here; ProbePort retries a slow dial
+	// before giving up on it.
+	if ProbePort(managedCityHost(), port) != PortProbeReachable {
 		return "", false
 	}
 	return port, true
