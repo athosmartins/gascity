@@ -1812,9 +1812,12 @@ func bdCommandRunnerWithManagedRetryErrContext(ctx context.Context, cityPath str
 		if !bdTransportRetryableError(cityPath, dir, env, err) {
 			return out, err
 		}
-		// A held managed Dolt (ga-3risy2) is not recovered; the plain retry
-		// below still happens.
-		if bdTransportRecoverableError(cityPath, dir, env, err) && recoverManagedBDCommandAllowed(cityPath) {
+		// A niced caller (every agent session is born at nice 15) does not
+		// recover the managed Dolt (ga-j91tsls): the Dolt it started would
+		// inherit that nice, and lowering it back needs root. A held managed
+		// Dolt (ga-3risy2) is not recovered either. In both cases this call
+		// still gets its plain retry below.
+		if bdTransportRecoverableError(cityPath, dir, env, err) && !managedDoltNiceRefusesRecovery() && recoverManagedBDCommandAllowed(cityPath) {
 			if recErr := recoverManagedBDCommand(cityPath); recErr != nil {
 				return out, err
 			}
