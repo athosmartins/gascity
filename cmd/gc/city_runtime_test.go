@@ -5695,6 +5695,91 @@ func TestCityRuntimeSoftReloadAcceptsDriftForAppliedAndNoChange(t *testing.T) {
 	}
 }
 
+// TestCityRuntimeWatchReloadAcceptsDriftOnlyForProtectedSessions pins the tick
+// wiring: a config-changed tick with no `gc reload --soft` request accepts drift
+// for an attached session and leaves a detached one to the reconciler.
+func TestCityRuntimeWatchReloadAcceptsDriftOnlyForProtectedSessions(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		attached   bool
+		wantAccept bool
+	}{
+		{name: "attached", attached: true, wantAccept: true},
+		{name: "detached", attached: false, wantAccept: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cityPath := t.TempDir()
+			tomlPath := filepath.Join(cityPath, "city.toml")
+			writeCityRuntimeSoftReloadConfig(t, tomlPath, "")
+			cfg, configRev := loadCityRuntimeControllerConfig(t, cityPath)
+			writeCityRuntimeSoftReloadConfig(t, tomlPath, "1s")
+
+			store := beads.NewMemStore()
+			oldHash := runtime.CoreFingerprint(runtime.Config{Command: "old-cmd"})
+			sessionBead, err := store.Create(beads.Bead{
+				Title:  "worker",
+				Type:   sessionBeadType,
+				Labels: []string{sessionBeadLabel},
+				Metadata: map[string]string{
+					"session_name":        "worker",
+					"template":            "worker",
+					"started_config_hash": oldHash,
+					"generation":          "1",
+					"state":               "active",
+				},
+			})
+			if err != nil {
+				t.Fatalf("Create(session): %v", err)
+			}
+
+			sp := runtime.NewFake()
+			if err := sp.Start(context.Background(), "worker", runtime.Config{Command: "old-cmd"}); err != nil {
+				t.Fatalf("Start(worker): %v", err)
+			}
+			sp.SetAttached("worker", tc.attached)
+			dirty := &atomic.Bool{}
+			dirty.Store(true)
+			var stdout, stderr bytes.Buffer
+			cr := newTestCityRuntime(t, CityRuntimeParams{
+				CityPath:    cityPath,
+				CityName:    "test-city",
+				TomlPath:    tomlPath,
+				ConfigRev:   configRev,
+				ConfigDirty: dirty,
+				Cfg:         cfg,
+				SP:          sp,
+				BuildFn: func(*config.City, runtime.Provider, beads.Store) DesiredStateResult {
+					return DesiredStateResult{State: map[string]TemplateParams{
+						"worker": {Command: "new-cmd", SessionName: "worker", TemplateName: "worker"},
+					}}
+				},
+				Dops:   newDrainOps(sp),
+				Rec:    events.Discard,
+				Stdout: &stdout,
+				Stderr: &stderr,
+			})
+			cr.od = nil
+			cs := newControllerState(context.Background(), cfg, sp, events.NewFake(), "test-city", cityPath)
+			cs.cityBeadStore = store
+			cr.setControllerState(cs)
+			cr.sessionDrains = newDrainTracker()
+			lastProviderName := "fake"
+			var prevPoolRunning map[string]bool
+
+			cr.tick(context.Background(), dirty, &lastProviderName, cityPath, &prevPoolRunning, "poke")
+
+			updated, err := store.Get(sessionBead.ID)
+			if err != nil {
+				t.Fatalf("Get(session): %v", err)
+			}
+			accepted := updated.Metadata["started_config_hash"] == runtime.CoreFingerprint(runtime.Config{Command: "new-cmd"})
+			if accepted != tc.wantAccept {
+				t.Fatalf("drift accepted = %v, want %v; stderr=%s stdout=%s", accepted, tc.wantAccept, stderr.String(), stdout.String())
+			}
+		})
+	}
+}
+
 func TestCityRuntimeReloadRestartsConfigWatcherWithNewPackTargets(t *testing.T) {
 	old := debounceDelay
 	debounceDelay = 5 * time.Millisecond

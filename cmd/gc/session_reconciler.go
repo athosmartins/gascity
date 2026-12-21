@@ -3419,6 +3419,34 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 								}
 								continue
 							}
+							// An always-on named session is never restarted or
+							// relaunched for drift. The acceptance pass runs only on
+							// a config-changed tick, so drift surfacing on a steady
+							// tick is accepted here. Only the mode rule applies:
+							// attachment and activity are handled above, with their
+							// own bounds. started_live_hash is left alone so the
+							// next tick still re-applies session_live.
+							if sessionIsAlwaysOnNamed(infoByID[id]) {
+								// vazio → n/a, this is a write; falhou → the stale
+								// hash stays, nothing is restarted, and the next tick
+								// retries.
+								patch, acceptErr := softReloadAcceptedHashMetadata(agentCfg, currentHash)
+								if acceptErr == nil {
+									acceptErr = sessFront.ApplyPatch(id, patch)
+								}
+								if acceptErr != nil {
+									fmt.Fprintf(stderr, "session reconciler: accepting always-on named config drift in place for %s: %v\n", name, acceptErr) //nolint:errcheck
+									continue
+								}
+								tick.apply(id, patch)
+								fmt.Fprintf(stderr, "config-drift %s: accepted in place (always-on named session never restarted on drift); stored=%s current=%s\n", name, truncateHashForLog(storedHash), truncateHashForLog(currentHash)) //nolint:errcheck
+								if trace != nil {
+									trace.RecordDecision(TraceSiteReconcilerConfigDrift, TraceReasonConfigDrift, TraceOutcomeAcceptedProtected, tp.TemplateName, name, configDriftTracePayload(storedHash, currentHash, driftedFields, traceRecordPayload{
+										"active_reason": "always_named",
+									}))
+								}
+								continue
+							}
 							if launchOnlyDrift {
 								relaunched, launchBatch := relaunchAgentForLaunchDrift(ctx, sp, sessFront, infoByID[id], name,
 									tp, cityPath, cfg, store, storedHash, currentHash, storedProvision, storedLaunch,
@@ -3498,6 +3526,25 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 									}))
 								}
 								fmt.Fprintf(stdout, "Skipping config-drift drain for '%s': live assigned work found\n", name) //nolint:errcheck
+								continue
+							}
+							// A gate-reviewer's verdict bead is unassigned, so the
+							// assigned-work probe above cannot see a review in
+							// progress.
+							// vazio → no pending verdict, drain proceeds;
+							// falhou/ilegível → no drain this tick.
+							deliveringVerdict, verdictErr := sessionIsReviewerDeliveringVerdict(cityPath, cfg, store, rigStores, infoByID[id])
+							if verdictErr != nil {
+								fmt.Fprintf(stderr, "session reconciler: checking pending verdict before config-drift drain for %s: %v\n", name, verdictErr) //nolint:errcheck
+								continue
+							}
+							if deliveringVerdict {
+								if trace != nil {
+									trace.RecordDecision(TraceSiteReconcilerConfigDrift, TraceReasonConfigDrift, TraceOutcomeDeferredActive, tp.TemplateName, name, configDriftTracePayload(storedHash, currentHash, driftedFields, traceRecordPayload{
+										"active_reason": "live_reviewer_verdict",
+									}))
+								}
+								fmt.Fprintf(stdout, "Skipping config-drift drain for '%s': gate-reviewer mid-review (pending verdict)\n", name) //nolint:errcheck
 								continue
 							}
 							if launchOnlyDrift {

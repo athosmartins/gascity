@@ -112,7 +112,7 @@ func TestPhase0ConfigDrift_IdleNamedSessionRestartsInPlaceWithoutCapVacancy(t *t
 		}},
 		NamedSessions: []config.NamedSession{{
 			Template: "worker",
-			Mode:     "always",
+			Mode:     "on_demand",
 		}},
 	}
 
@@ -123,7 +123,7 @@ func TestPhase0ConfigDrift_IdleNamedSessionRestartsInPlaceWithoutCapVacancy(t *t
 		Alias:                   "worker",
 		Command:                 "new-cmd",
 		ConfiguredNamedIdentity: "worker",
-		ConfiguredNamedMode:     "always",
+		ConfiguredNamedMode:     "on_demand",
 	}
 
 	oldRuntime := runtime.Config{Command: "old-cmd"}
@@ -137,7 +137,7 @@ func TestPhase0ConfigDrift_IdleNamedSessionRestartsInPlaceWithoutCapVacancy(t *t
 	env.setSessionMetadata(&session, map[string]string{
 		namedSessionMetadataKey:      "true",
 		namedSessionIdentityMetadata: "worker",
-		namedSessionModeMetadata:     "always",
+		namedSessionModeMetadata:     "on_demand",
 		"session_key":                "old-provider-conversation",
 		"started_config_hash":        runtime.CoreFingerprint(oldRuntime),
 		"started_live_hash":          runtime.LiveFingerprint(oldRuntime),
@@ -170,6 +170,8 @@ func TestPhase0ConfigDrift_IdleNamedSessionRestartsInPlaceWithoutCapVacancy(t *t
 }
 
 func TestPhase0ConfigDrift_NamedSessionBoundsRecentActivityDeferral(t *testing.T) {
+	// NOTE: on_demand on purpose. An always-on named session is never restarted
+	// on config drift, so what this test covers applies to other named modes.
 	// Recent activity is a headless-use signal, but it must not let a live
 	// process loop hide one fixed config-drift episode forever.
 	env := newReconcilerTestEnv()
@@ -181,7 +183,7 @@ func TestPhase0ConfigDrift_NamedSessionBoundsRecentActivityDeferral(t *testing.T
 		}},
 		NamedSessions: []config.NamedSession{{
 			Template: "worker",
-			Mode:     "always",
+			Mode:     "on_demand",
 		}},
 	}
 
@@ -192,7 +194,7 @@ func TestPhase0ConfigDrift_NamedSessionBoundsRecentActivityDeferral(t *testing.T
 		Alias:                   "worker",
 		Command:                 "new-cmd",
 		ConfiguredNamedIdentity: "worker",
-		ConfiguredNamedMode:     "always",
+		ConfiguredNamedMode:     "on_demand",
 	}
 
 	oldRuntime := runtime.Config{Command: "old-cmd"}
@@ -207,7 +209,7 @@ func TestPhase0ConfigDrift_NamedSessionBoundsRecentActivityDeferral(t *testing.T
 	env.setSessionMetadata(&session, map[string]string{
 		namedSessionMetadataKey:      "true",
 		namedSessionIdentityMetadata: "worker",
-		namedSessionModeMetadata:     "always",
+		namedSessionModeMetadata:     "on_demand",
 		"started_config_hash":        runtime.CoreFingerprint(oldRuntime),
 		"started_live_hash":          runtime.LiveFingerprint(oldRuntime),
 	})
@@ -246,6 +248,8 @@ func TestPhase0ConfigDrift_NamedSessionBoundsRecentActivityDeferral(t *testing.T
 }
 
 func TestPhase0ConfigDrift_NamedSessionDrainsWhenStaleActivity(t *testing.T) {
+	// NOTE: on_demand on purpose. An always-on named session is never restarted
+	// on config drift, so what this test covers applies to other named modes.
 	// When a named session has stale activity (beyond threshold) and
 	// is not attached, config-drift should proceed.
 	env := newReconcilerTestEnv()
@@ -257,7 +261,7 @@ func TestPhase0ConfigDrift_NamedSessionDrainsWhenStaleActivity(t *testing.T) {
 		}},
 		NamedSessions: []config.NamedSession{{
 			Template: "worker",
-			Mode:     "always",
+			Mode:     "on_demand",
 		}},
 	}
 
@@ -268,7 +272,7 @@ func TestPhase0ConfigDrift_NamedSessionDrainsWhenStaleActivity(t *testing.T) {
 		Alias:                   "worker",
 		Command:                 "new-cmd",
 		ConfiguredNamedIdentity: "worker",
-		ConfiguredNamedMode:     "always",
+		ConfiguredNamedMode:     "on_demand",
 	}
 
 	oldRuntime := runtime.Config{Command: "old-cmd"}
@@ -283,7 +287,7 @@ func TestPhase0ConfigDrift_NamedSessionDrainsWhenStaleActivity(t *testing.T) {
 	env.setSessionMetadata(&session, map[string]string{
 		namedSessionMetadataKey:      "true",
 		namedSessionIdentityMetadata: "worker",
-		namedSessionModeMetadata:     "always",
+		namedSessionModeMetadata:     "on_demand",
 		"started_config_hash":        runtime.CoreFingerprint(oldRuntime),
 		"started_live_hash":          runtime.LiveFingerprint(oldRuntime),
 	})
@@ -789,6 +793,8 @@ func TestConfigDrift_AttachedSessionSurvivesTransientFalseNegative(t *testing.T)
 }
 
 func TestConfigDrift_DetachAllowsDriftToResume(t *testing.T) {
+	// NOTE: on_demand on purpose. An always-on named session is never restarted
+	// on config drift, so what this test covers applies to other named modes.
 	// After an attached session detaches, config-drift should proceed
 	// with restart-in-place for named sessions.
 	env := newReconcilerTestEnv()
@@ -801,7 +807,7 @@ func TestConfigDrift_DetachAllowsDriftToResume(t *testing.T) {
 		}},
 		NamedSessions: []config.NamedSession{{
 			Template: "worker",
-			Mode:     "always",
+			Mode:     "on_demand",
 		}},
 	}
 
@@ -812,7 +818,7 @@ func TestConfigDrift_DetachAllowsDriftToResume(t *testing.T) {
 		Alias:                   "worker",
 		Command:                 "new-cmd",
 		ConfiguredNamedIdentity: "worker",
-		ConfiguredNamedMode:     "always",
+		ConfiguredNamedMode:     "on_demand",
 	}
 
 	oldRuntime := runtime.Config{Command: "old-cmd"}
@@ -826,7 +832,7 @@ func TestConfigDrift_DetachAllowsDriftToResume(t *testing.T) {
 	env.setSessionMetadata(&session, map[string]string{
 		namedSessionMetadataKey:      "true",
 		namedSessionIdentityMetadata: "worker",
-		namedSessionModeMetadata:     "always",
+		namedSessionModeMetadata:     "on_demand",
 		"session_key":                "old-provider-conversation",
 		"started_config_hash":        runtime.CoreFingerprint(oldRuntime),
 		"started_live_hash":          runtime.LiveFingerprint(oldRuntime),

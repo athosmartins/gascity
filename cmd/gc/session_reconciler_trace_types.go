@@ -244,6 +244,11 @@ const (
 	// event.
 	TraceOutcomeRebaselinedVersionMismatch TraceOutcomeCode = "rebaselined_version_mismatch"
 
+	// TraceOutcomeAcceptedProtected marks config drift on an always-on named
+	// session that reached the restart decision and was accepted in place
+	// instead: hashes rebaselined, no restart, no drain, no event.
+	TraceOutcomeAcceptedProtected TraceOutcomeCode = "accepted_protected"
+
 	TraceOutcomeKeptOpen            TraceOutcomeCode = "kept_open"
 	TraceOutcomeDeferred            TraceOutcomeCode = "deferred"
 	TraceOutcomeCancelPending       TraceOutcomeCode = "cancel_pending"
