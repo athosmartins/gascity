@@ -344,6 +344,48 @@ func TestAgentReachesWorkflowStoreCityScopedReachesAnyStore(t *testing.T) {
 	}
 }
 
+// TestAgentReachesWorkflowStoreDirLessAgentWithRigWorkDir pins the sling
+// cross-store route guard for the shape every crew and pool-template agent in
+// this city has: no dir, no scope, work_dir inside a rig (ga-f7k65a / ga-eshgv).
+// The guard must classify it by where its bd context reads (the rig store), or
+// a legitimate route to e.g. wa-worker is refused with CrossStoreRouteError.
+func TestAgentReachesWorkflowStoreDirLessAgentWithRigWorkDir(t *testing.T) {
+	cfg := &config.City{
+		Rigs: []config.Rig{{Name: "whatsapp_automation", Path: "/c/whatsapp_automation", Prefix: "wa"}},
+	}
+	agent := &config.Agent{Name: "wa-worker", WorkDir: "/c/whatsapp_automation/crew/worker"}
+
+	if !AgentReachesWorkflowStore("rig:whatsapp_automation", agent, "/c", cfg) {
+		t.Fatal("dir-less agent with a rig work_dir must reach its rig store")
+	}
+	if AgentReachesWorkflowStore("city:test-city", agent, "/c", cfg) {
+		t.Fatal("dir-less agent with a rig work_dir must not be classified city-only")
+	}
+
+	// A dir-less agent whose work_dir is outside every rig stays city-only.
+	cityOnly := &config.Agent{Name: "city-crew", WorkDir: "/c/.gc/agents/city-crew"}
+	if !AgentReachesWorkflowStore("city:test-city", cityOnly, "/c", cfg) {
+		t.Fatal("dir-less agent outside every rig must reach the city store")
+	}
+	if AgentReachesWorkflowStore("rig:whatsapp_automation", cityOnly, "/c", cfg) {
+		t.Fatal("dir-less agent outside every rig must not reach a rig store")
+	}
+}
+
+func TestAgentReachableStoreLabelDirLessAgentWithRigWorkDir(t *testing.T) {
+	cfg := &config.City{
+		Rigs: []config.Rig{{Name: "whatsapp_automation", Path: "/c/whatsapp_automation", Prefix: "wa"}},
+	}
+	agent := &config.Agent{Name: "wa-worker", WorkDir: "/c/whatsapp_automation/crew/worker"}
+	if got := AgentReachableStoreLabel(agent, "/c", "test-city", cfg); got != "rig:whatsapp_automation" {
+		t.Fatalf("AgentReachableStoreLabel() = %q, want %q", got, "rig:whatsapp_automation")
+	}
+	cityOnly := &config.Agent{Name: "city-crew", WorkDir: "/c/.gc/agents/city-crew"}
+	if got := AgentReachableStoreLabel(cityOnly, "/c", "test-city", cfg); got != "city:test-city" {
+		t.Fatalf("AgentReachableStoreLabel() = %q, want %q", got, "city:test-city")
+	}
+}
+
 func TestAgentIsCrossStoreEligible(t *testing.T) {
 	if !AgentIsCrossStoreEligible(&config.Agent{Scope: "city"}) {
 		t.Fatal("scope=city must be cross-store eligible")
