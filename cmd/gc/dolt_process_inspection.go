@@ -704,6 +704,9 @@ func doltProcessCPUPercentFromPS(pid int, timeout time.Duration) (float64, error
 	defer cancel()
 
 	cmd := exec.CommandContext(ctx, "ps", "-p", strconv.Itoa(pid), "-o", "%cpu=")
+	// ps(1) prints %cpu with the locale's decimal separator ("243,5" under
+	// pt_BR.UTF-8), which ParseFloat rejects.
+	cmd.Env = append(os.Environ(), "LC_ALL=C")
 	cmd.WaitDelay = 100 * time.Millisecond
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Cancel = func() error {

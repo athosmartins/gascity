@@ -177,6 +177,27 @@ func TestDoltProcessCPUPercentFromPSParsesOutput(t *testing.T) {
 	}
 }
 
+// ps(1) renders %cpu with the locale's decimal separator ("243,5" under
+// pt_BR.UTF-8, the production host), so the probe has to pin the C locale.
+func TestDoltProcessCPUPercentFromPSPinsCLocale(t *testing.T) {
+	binDir := t.TempDir()
+	psPath := filepath.Join(binDir, "ps")
+	script := "#!/bin/sh\nif [ \"$LC_ALL\" = C ]; then echo ' 243.5'; else echo ' 243,5'; fi\n"
+	if err := os.WriteFile(psPath, []byte(script), 0o755); err != nil {
+		t.Fatalf("WriteFile(ps): %v", err)
+	}
+	t.Setenv("PATH", strings.Join([]string{binDir, os.Getenv("PATH")}, string(os.PathListSeparator)))
+	t.Setenv("LC_ALL", "pt_BR.UTF-8")
+
+	pct, err := doltProcessCPUPercentFromPS(os.Getpid(), time.Second)
+	if err != nil {
+		t.Fatalf("doltProcessCPUPercentFromPS() error = %v", err)
+	}
+	if pct != 243.5 {
+		t.Fatalf("doltProcessCPUPercentFromPS() = %v, want 243.5", pct)
+	}
+}
+
 func TestDoltProcessCPUPercentFromPSReturnsWhenPSHangs(t *testing.T) {
 	binDir := t.TempDir()
 	psPath := filepath.Join(binDir, "ps")

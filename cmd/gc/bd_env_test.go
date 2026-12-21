@@ -6310,8 +6310,15 @@ func TestRecoverManagedDoltAppearsSaturatedNotDown(t *testing.T) {
 			recoverManagedDoltProcessCPUPercent = func(int, time.Duration) (float64, error) {
 				return tc.pct, tc.err
 			}
+			var notice strings.Builder
+			origWriter := recoverManagedDoltNoticeWriter
+			recoverManagedDoltNoticeWriter = &notice
+			defer func() { recoverManagedDoltNoticeWriter = origWriter }()
 			if got := recoverManagedDoltAppearsSaturatedNotDown(cityPath); got != tc.want {
 				t.Fatalf("recoverManagedDoltAppearsSaturatedNotDown() = %v, want %v (cpu=%v err=%v)", got, tc.want, tc.pct, tc.err)
+			}
+			if tc.err != nil && !strings.Contains(notice.String(), tc.err.Error()) {
+				t.Fatalf("notice = %q, want it to report %v", notice.String(), tc.err)
 			}
 		})
 	}

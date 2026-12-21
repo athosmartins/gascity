@@ -12,8 +12,9 @@ import (
 	"time"
 )
 
-// ga-j91tsls: a process that runs at nice > 0 must never stop or start the
-// managed Dolt.
+// ga-j91tsls: the automatic recovery paths (the two doors below, and the
+// "recover" provider op) refuse to run from a process at nice > 0. An explicit
+// `gc dolt start` or `gc dolt restart` from a niced shell is not gated here.
 //
 // Whatever Dolt such a process spawns is its child and inherits the nice, and
 // lowering it back needs root (setpriority: Permission denied), so the server
