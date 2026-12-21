@@ -6,6 +6,9 @@ import (
 	"io"
 	"strings"
 
+	"github.com/gastownhall/gascity/internal/beads"
+	"github.com/gastownhall/gascity/internal/clock"
+	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/runtime"
 	"github.com/gastownhall/gascity/internal/session"
 )
@@ -87,6 +90,91 @@ func acceptConfigDriftAcrossSessions(
 	dt *drainTracker,
 	stderr io.Writer,
 ) softReloadAcceptanceResult {
+	return acceptConfigDrift("soft reload", nil, sessFront, desired, sessionBeads, sp, dt, stderr)
+}
+
+// acceptConfigDriftForProtectedSessions is the config-watch and plain
+// `gc reload` counterpart of acceptConfigDriftAcrossSessions: it accepts drift
+// in place only for sessions sessionProtectedFromConfigDrift reports, so a
+// config edit cannot drain, re-prime or restart them. Every other session is
+// left for the reconciler to handle on the same tick.
+func acceptConfigDriftForProtectedSessions(
+	sessFront *session.Store,
+	desired map[string]TemplateParams,
+	sessionBeads *sessionBeadSnapshot,
+	sp runtime.Provider,
+	dt *drainTracker,
+	cityPath string,
+	cfg *config.City,
+	clk clock.Clock,
+	stderr io.Writer,
+) softReloadAcceptanceResult {
+	var store beads.Store
+	if sessFront.Backed() {
+		store = sessFront.Store().Store
+	}
+	protected := func(info session.Info, name string) bool {
+		return sessionProtectedFromConfigDrift(info, sp, cityPath, store, cfg, name, clk)
+	}
+	return acceptConfigDrift("config reload", protected, sessFront, desired, sessionBeads, sp, dt, stderr)
+}
+
+// sessionIsAlwaysOnNamed reports whether the session is a configured named
+// session with mode "always". It reads bead metadata only, so it holds for an
+// idle, detached session that every runtime probe would call unused.
+func sessionIsAlwaysOnNamed(info session.Info) bool {
+	return isNamedSessionInfo(info) && namedSessionModeInfo(info) == "always"
+}
+
+// sessionProtectedFromConfigDrift reports whether a config change must not
+// disrupt this session: always-on named, attached, waiting on a pending
+// interaction, or a named session in active use.
+func sessionProtectedFromConfigDrift(
+	info session.Info,
+	sp runtime.Provider,
+	cityPath string,
+	store beads.Store,
+	cfg *config.City,
+	name string,
+	clk clock.Clock,
+) bool {
+	if sessionIsAlwaysOnNamed(info) {
+		return true
+	}
+	// vazio → not attached, the checks below decide; falhou/ilegível → not
+	// accepted on that ground (a positive answer counts even with an error), so
+	// nothing is written and the reconciler's own attachment probe decides
+	// whether this tick may touch the session.
+	if attached, _ := sessionAttachedForConfigDrift(info.ID, sp, cityPath, store, cfg, name); attached {
+		return true
+	}
+	// vazio → no pending interaction; falhou/ilegível → read as none, so not
+	// accepted on that ground and the reconciler treats the session as usual.
+	if pendingInteractionKeepsAwakeInfo(info, sp, name, clk) {
+		return true
+	}
+	if !isNamedSessionInfo(info) {
+		return false
+	}
+	// vazio → idle, not accepted; falhou/ilegível → not accepted on that
+	// ground, so the reconciler's bounded deferral handles the session.
+	_, active, err := namedSessionActiveUseReasonInfo(info, sp, name, clk)
+	return err == nil && active
+}
+
+// acceptConfigDrift is the loop shared by the two acceptance passes. A nil
+// include accepts every drifted session; otherwise include is consulted only for
+// sessions that actually drifted.
+func acceptConfigDrift(
+	logPrefix string,
+	include func(info session.Info, name string) bool,
+	sessFront *session.Store,
+	desired map[string]TemplateParams,
+	sessionBeads *sessionBeadSnapshot,
+	sp runtime.Provider,
+	dt *drainTracker,
+	stderr io.Writer,
+) softReloadAcceptanceResult {
 	result := softReloadAcceptanceResult{DesiredEmpty: len(desired) == 0}
 	if !sessFront.Backed() {
 		return result
@@ -95,7 +183,7 @@ func acceptConfigDriftAcrossSessions(
 		var err error
 		sessionBeads, err = loadSessionBeadSnapshot(sessFront.Store().Store)
 		if err != nil {
-			fmt.Fprintf(stderr, "soft reload: listing session beads: %v\n", err) //nolint:errcheck // best-effort stderr
+			fmt.Fprintf(stderr, "%s: listing session beads: %v\n", logPrefix, err) //nolint:errcheck // best-effort stderr
 			return result
 		}
 	}
@@ -130,23 +218,26 @@ func acceptConfigDriftAcrossSessions(
 		if storedHash == currentHash {
 			continue
 		}
+		if include != nil && !include(info, name) {
+			continue
+		}
 		if err := clearSoftReloadConfigDriftDrainAckInfo(info, sp, dt); err != nil {
 			result.Failed++
 			result.FailedSessions = append(result.FailedSessions, name)
-			fmt.Fprintf(stderr, "soft reload: clearing config-drift drain ack metadata for %s: %v; leaving config hash unchanged\n", name, err) //nolint:errcheck // best-effort stderr
+			fmt.Fprintf(stderr, "%s: clearing config-drift drain ack metadata for %s: %v; leaving config hash unchanged\n", logPrefix, name, err) //nolint:errcheck // best-effort stderr
 			continue
 		}
 		metadata, err := softReloadAcceptedHashMetadata(agentCfg, currentHash)
 		if err != nil {
 			result.Failed++
 			result.FailedSessions = append(result.FailedSessions, name)
-			fmt.Fprintf(stderr, "soft reload: preparing config hash metadata for %s: %v\n", name, err) //nolint:errcheck // best-effort stderr
+			fmt.Fprintf(stderr, "%s: preparing config hash metadata for %s: %v\n", logPrefix, name, err) //nolint:errcheck // best-effort stderr
 			continue
 		}
 		if err := sessFront.ApplyPatch(info.ID, metadata); err != nil {
 			result.Failed++
 			result.FailedSessions = append(result.FailedSessions, name)
-			fmt.Fprintf(stderr, "soft reload: updating config hash metadata for %s: %v\n", name, err) //nolint:errcheck // best-effort stderr
+			fmt.Fprintf(stderr, "%s: updating config hash metadata for %s: %v\n", logPrefix, name, err) //nolint:errcheck // best-effort stderr
 			continue
 		}
 		if cancelSoftReloadConfigDriftDrainInfo(info, sp, dt) {
