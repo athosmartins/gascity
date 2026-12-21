@@ -228,6 +228,10 @@ func buildAwakeInputFromReconcilerWithObservationErrors(
 			attached, err := workerSessionTargetAttachedWithConfig("", nil, sp, nil, name)
 			if errors.Is(err, runtime.ErrRuntimeUnavailable) {
 				input.AttachedSessions[name] = true
+				if input.AttachmentUnknown == nil {
+					input.AttachmentUnknown = make(map[string]bool)
+				}
+				input.AttachmentUnknown[name] = true
 				observationErrors[name] = err
 			} else if err == nil && attached {
 				input.AttachedSessions[name] = true
