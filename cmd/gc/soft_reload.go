@@ -120,7 +120,7 @@ func sessionIsAlwaysOnNamed(info session.Info) bool {
 }
 
 // sessionProtectedFromConfigDrift reports whether a config change must not
-// disrupt this session: always-on named, attached, waiting on a pending
+// disrupt this session: always-on named, pinned, attached, waiting on a pending
 // interaction, or a named session in active use.
 func sessionProtectedFromConfigDrift(
 	info session.Info,
@@ -130,6 +130,11 @@ func sessionProtectedFromConfigDrift(
 	clk clock.Clock,
 ) bool {
 	if sessionIsAlwaysOnNamed(info) {
+		return true
+	}
+	// ga-84rm: the operator pinned it. No probe, so it holds for an idle,
+	// detached session.
+	if sessionPinnedAwakeInfo(info) {
 		return true
 	}
 	// An unreadable attach state reads as not attached; see
