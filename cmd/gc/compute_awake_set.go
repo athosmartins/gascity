@@ -49,10 +49,9 @@ type AwakeAgent struct {
 	// identity (max_active_sessions == 1, no namepool; the bridge fills it from
 	// config.Agent.UsesCanonicalSingletonPoolIdentity). For these agents at
 	// most ONE bead may be awake at a time across ALL activation paths —
-	// new/sling, wake, resume, and reconciler-revive. The new/sling path has
-	// its own cap+mutex, but the resume/wake/revive path reactivates an
-	// EXISTING bead and bypasses that check, so the awake-set must enforce
-	// the single-identity mutex here too (ga-b41wn).
+	// new/sling, wake, resume, and reconciler-revive. The resume/wake/revive
+	// path reactivates an EXISTING bead, so a creation-time check does not
+	// cover it and the awake-set enforces the single identity (ga-b41wn).
 	SingletonIdentity bool
 }
 
@@ -323,9 +322,11 @@ func ComputeAwakeSet(input AwakeInput) map[string]AwakeDecision {
 		// session is always "desired", so the reconciler wakes it again as a
 		// fresh process with nothing to do, and the idle_timeout of a pool
 		// agent whose sessions are opened with `gc session new` (the Pilot's
-		// dog-remote) never frees the slot. It wakes again only through the
-		// passes that carry real demand: explicit wake, assigned work, pending
-		// create, a pending interaction or an attached client. See ga-2hd02v.1.22.
+		// dog-remote) never frees the slot. Skipping here only means "being
+		// manual" no longer desires it; the other passes and overrides still
+		// wake it for their own reasons (explicit wake, assigned work, pending
+		// create, pending interaction, attached client, ready wait, pin, pending
+		// continuation reset). See ga-2hd02v.1.22.
 		if bead.State == "asleep" && bead.SleepReason == string(sessionpkg.SleepReasonIdleTimeout) {
 			continue
 		}
@@ -591,10 +592,9 @@ func ComputeAwakeSet(input AwakeInput) map[string]AwakeDecision {
 	//
 	// A singleton-crew agent (max_active_sessions == 1, no namepool) collapses
 	// every session bead to ONE canonical identity, so at most one of its beads
-	// may be awake at a time. The gc session new / SLING activation path already
-	// enforces this via a cap + mutex (ga-i67t), but the resume / wake /
-	// reconciler-revive path reactivates an EXISTING bead and never re-checks
-	// the cap. That left a window where a second bead — e.g. a manual
+	// may be awake at a time. A check made when a session is created cannot
+	// guarantee that: the resume / wake / reconciler-revive path reactivates an
+	// EXISTING bead. That left a window where a second bead — e.g. a manual
 	// `--resume` bead with continuation_reset_pending — could be marked awake
 	// alongside the live canonical session, producing TWO active sessions for
 	// the same crew identity on the same rig (observed: digo-wa).
