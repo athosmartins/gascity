@@ -3398,6 +3398,38 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 							}
 							continue
 						}
+						// A resume-wake session (interactive crew) is never
+						// restarted for a scripts-only drift: the staged copy
+						// is inert and the restart would cut a live
+						// conversation. A creating session keeps the normal
+						// path so a stuck start is still recycled.
+						// vazio → not scripts-only; falhou/ilegível → same,
+						// normal path.
+						if cfgAgent.EffectiveWakeMode() == "resume" && stateBeforeHeal != sessionpkg.StateCreating &&
+							!sessionIsGateReviewerTemplate(infoByID[id], cfg) &&
+							runtime.ConfigDriftIsCopyEntryContentOnly(infoByID[id].CoreHashBreakdown, agentCfg, runtime.ScriptsCopyRelDst) {
+							// vazio → n/a, this is a write; falhou → the stale
+							// hash stays, nothing is restarted, and the next tick
+							// retries.
+							patch, acceptErr := softReloadAcceptedHashMetadata(agentCfg, currentHash)
+							if acceptErr == nil {
+								acceptErr = sessFront.ApplyPatch(id, patch)
+							}
+							if acceptErr != nil {
+								fmt.Fprintf(stderr, "session reconciler: accepting scripts-only config drift in place for %s: %v\n", name, acceptErr) //nolint:errcheck
+								continue
+							}
+							tick.apply(id, patch)
+							drainCancelled := cancelSessionConfigDriftDrainInfo(infoByID[id], sp, dt)
+							fmt.Fprintf(stderr, "config-drift %s: scripts-only content drift accepted in place (resume-wake session); stored=%s current=%s\n", name, truncateHashForLog(storedHash), truncateHashForLog(currentHash)) //nolint:errcheck
+							if trace != nil {
+								trace.RecordDecision(TraceSiteReconcilerConfigDrift, TraceReasonConfigDrift, TraceOutcomeAcceptedProtected, tp.TemplateName, name, configDriftTracePayload(storedHash, currentHash, driftedFields, traceRecordPayload{
+									"active_reason":  "resume_scripts_content_only",
+									"drain_canceled": drainCancelled,
+								}))
+							}
+							continue
+						}
 						if isNamedSessionInfo(infoByID[id]) {
 							// Defer config-drift restart for named sessions
 							// that are actively in use (pending interaction,

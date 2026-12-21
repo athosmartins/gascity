@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"testing"
 	"time"
 
@@ -14,6 +15,7 @@ import (
 
 var (
 	scriptsDriftFreshWorker = config.Agent{Name: "wa-worker", WakeMode: "fresh"}
+	scriptsDriftResumeCrew  = config.Agent{Name: "peter-wa"}
 )
 
 // setupScriptsDrift builds a live session of agentCfg that started with the
@@ -102,4 +104,83 @@ func TestReconcileSessionBeads_ConfigDriftScriptsAndCommandStillDrainsFreshWake(
 		map[string]time.Duration{"creation_complete_at": asyncStartDriftExemptionTimeout + time.Minute})
 	env.reconcile([]beads.Bead{session})
 	requireConfigDriftDrain(t, env, session.ID)
+}
+
+// A resume-wake crew session is never drained for a scripts-only drift: the
+// core baseline moves to the current config and the live baseline stays.
+func TestReconcileSessionBeads_ConfigDriftScriptsOnlyAcceptedInPlaceForResumeWake(t *testing.T) {
+	env, session, current := setupScriptsDrift(t, scriptsDriftResumeCrew, "", "active", nil)
+	liveBefore := env.sessionInfo(session.ID).StartedLiveHash
+
+	env.reconcile([]beads.Bead{session})
+
+	if ds := env.dt.get(session.ID); ds != nil {
+		t.Fatalf("scripts-only drift must not drain a resume-wake session, got drain=%+v stderr=%s", ds, env.stderr.String())
+	}
+	got := env.sessionInfo(session.ID)
+	if want := runtime.CoreFingerprint(current); got.StartedConfigHash != want {
+		t.Errorf("started_config_hash = %q, want rebaselined to %q", got.StartedConfigHash, want)
+	}
+	if got.StartedLiveHash != liveBefore {
+		t.Errorf("started_live_hash = %q, want untouched %q", got.StartedLiveHash, liveBefore)
+	}
+}
+
+// A config-drift drain already under way is canceled once the drift turns out
+// to be scripts-only.
+func TestReconcileSessionBeads_ConfigDriftScriptsOnlyCancelsBegunDrainForResumeWake(t *testing.T) {
+	env, session, _ := setupScriptsDrift(t, scriptsDriftResumeCrew, "", "active", nil)
+	if !beginSessionDrainInfo(env.sessionInfo(session.ID), env.sp, env.dt, "config-drift", env.clk, time.Minute) {
+		t.Fatal("could not begin the config-drift drain")
+	}
+
+	env.reconcile([]beads.Bead{session})
+
+	if ds := env.dt.get(session.ID); ds != nil {
+		t.Fatalf("begun config-drift drain must be canceled, got drain=%+v stderr=%s", ds, env.stderr.String())
+	}
+}
+
+func TestReconcileSessionBeads_ConfigDriftStillDrainsResumeWakeBeyondScriptsOnly(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		oldCommand string
+		state      string
+		stamps     map[string]time.Duration
+	}{
+		{"command changed too", "old-cmd", "active", nil},
+		{"still creating", "", "creating", map[string]time.Duration{"pending_create_started_at": asyncStartDriftExemptionTimeout + time.Minute}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env, session, _ := setupScriptsDrift(t, scriptsDriftResumeCrew, tc.oldCommand, tc.state, tc.stamps)
+			env.reconcile([]beads.Bead{session})
+			requireConfigDriftDrain(t, env, session.ID)
+		})
+	}
+}
+
+type rebaselineErrStore struct{ beads.Store }
+
+func (s rebaselineErrStore) SetMetadataBatch(id string, kvs map[string]string) error {
+	if _, ok := kvs["started_config_hash"]; ok {
+		return errors.New("write failed")
+	}
+	return s.Store.SetMetadataBatch(id, kvs)
+}
+
+// A session whose baseline cannot be written is neither drained nor marked
+// accepted, so the next tick retries.
+func TestReconcileSessionBeads_ConfigDriftScriptsOnlyRebaselineFailureKeepsSession(t *testing.T) {
+	env, session, _ := setupScriptsDrift(t, scriptsDriftResumeCrew, "", "active", nil)
+	before := env.sessionInfo(session.ID).StartedConfigHash
+	env.store = rebaselineErrStore{env.store}
+
+	env.reconcile([]beads.Bead{session})
+
+	if ds := env.dt.get(session.ID); ds != nil {
+		t.Fatalf("failed rebaseline must not drain, got drain=%+v stderr=%s", ds, env.stderr.String())
+	}
+	if got := env.sessionInfo(session.ID).StartedConfigHash; got != before {
+		t.Errorf("started_config_hash = %q, want unchanged %q", got, before)
+	}
 }
