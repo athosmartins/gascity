@@ -1627,10 +1627,16 @@ type SessionConfig struct {
 	// automatically. Set explicitly to override.
 	Socket string `toml:"socket,omitempty"`
 	// RemoteMatch is a substring pattern for the hybrid provider to route
-	// sessions to the remote (K8s) backend. Sessions whose names contain
-	// this pattern go to K8s; all others stay local (tmux).
+	// sessions to the remote backend (K8s, or RemoteExec when set). Sessions
+	// whose names contain this pattern go there; all others stay local (tmux).
 	// Overridden by the GC_HYBRID_REMOTE_MATCH env var if set.
 	RemoteMatch string `toml:"remote_match,omitempty"`
+	// RemoteExec is the path of a session script (the exec: protocol) that the
+	// hybrid provider uses as its remote backend instead of K8s: sessions whose
+	// names contain RemoteMatch are started, peeked, nudged and stopped through
+	// it. An "exec:" prefix is accepted. Overridden by the GC_HYBRID_REMOTE_EXEC
+	// env var if set. When empty the remote backend stays K8s.
+	RemoteExec string `toml:"remote_exec,omitempty"`
 }
 
 // durationOr parses raw as a Go duration, returning def when raw is empty or
