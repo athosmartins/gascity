@@ -1458,6 +1458,8 @@ func (cr *CityRuntime) tick(
 		cr.applyProtectedConfigDriftAcceptance(result.State, sessionBeads)
 		recordPhase(TraceSiteConfigReload, "apply_protected_config_drift_acceptance", phaseStart, nil)
 		phaseStart = time.Now()
+		// vazio → no sessions to reconcile; falhou → logged and nil, so
+		// beadReconcileTick loads the snapshot itself.
 		sessionBeads = cr.loadSessionBeadSnapshot()
 		recordPhase(TraceSiteSessionSnapshot, "load_session_snapshot.after_protected_drift_acceptance", phaseStart, traceSessionSnapshotFields(sessionBeads))
 	}
