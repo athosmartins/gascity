@@ -398,8 +398,8 @@ func renormalizeFederatedCommand(federated string) string {
 	// Suffix-matched so one pair covers both the routed tier (no explicit
 	// --sort; the reader's canonical priority order decides) and the
 	// migration fallback (which keeps --sort oldest for its retirement window).
-	federated = strings.ReplaceAll(federated, `--limit=20) || exit $?`, `--limit=20 2>/dev/null)`)
-	federated = strings.ReplaceAll(federated, `--limit=20 2>/dev/null) || exit $?`, `--limit=20 2>/dev/null)`)
+	federated = strings.ReplaceAll(federated, `--limit=0) || exit $?`, `--limit=0 2>/dev/null)`)
+	federated = strings.ReplaceAll(federated, `--limit=0 2>/dev/null) || exit $?`, `--limit=0 2>/dev/null)`)
 	return federated
 }
 

@@ -702,7 +702,13 @@ func attachFormulaToBead(opts SlingOpts, deps SlingDeps, querier BeadQuerier, be
 		// intentional counterpart to slingFormula, which routes the standalone
 		// wisp root. Do not "fix" this to wispRootID — it would orphan the
 		// work. See gastownhall/gascity#2848 and TestOnFormulaAttachesAndRoutes.
-		return finalize(opts, deps, beadID, method, result)
+		finalResult, finalErr := finalize(opts, deps, beadID, method, result)
+		if finalErr != nil {
+			if rollbackErr := rollbackOrphanedMoleculeAttachment(deps, beadID, wispRootID); rollbackErr != nil {
+				return finalResult, errors.Join(finalErr, rollbackErr)
+			}
+		}
+		return finalResult, finalErr
 	}
 	runGraph := func() (pendingSourceWorkflowLaunch, error) {
 		mResult, err := InstantiateSlingFormula(context.Background(), formulaName, SlingFormulaSearchPaths(deps, a), molecule.Options{
@@ -724,6 +730,25 @@ func attachFormulaToBead(opts SlingOpts, deps SlingDeps, querier BeadQuerier, be
 // slingPlainBead handles plain bead routing (no formula).
 func slingPlainBead(opts SlingOpts, deps SlingDeps, beadID string, result SlingResult) (SlingResult, error) {
 	return finalize(opts, deps, beadID, "bead", result)
+}
+
+// rollbackOrphanedMoleculeAttachment undoes a legacy molecule attachment whose
+// routing failed. Left in place, molecule_id keeps a molecule that routed
+// nothing, and a retry on an assigned bead fails with "already has attached
+// molecule" because only an unassigned parent gets it burned automatically. The
+// molecule lives in the graph store and the source bead in the work store.
+func rollbackOrphanedMoleculeAttachment(deps SlingDeps, beadID, wispRootID string) error {
+	if deps.Store == nil || strings.TrimSpace(wispRootID) == "" {
+		return nil
+	}
+	var rollbackErr error
+	if _, err := molecule.CloseSubtree(deps.graphStore(), wispRootID); err != nil {
+		rollbackErr = errors.Join(rollbackErr, fmt.Errorf("closing orphaned molecule %s: %w", wispRootID, err))
+	}
+	if err := deps.Store.SetMetadata(beadID, beadmeta.MoleculeIDMetadataKey, ""); err != nil {
+		rollbackErr = errors.Join(rollbackErr, fmt.Errorf("clearing molecule_id on %s: %w", beadID, err))
+	}
+	return rollbackErr
 }
 
 // finalize executes the sling command, records telemetry, sets merge

@@ -566,11 +566,13 @@ func workerIsServed(bead beads.Bead, opts readyOpts, metaWant []metadataFieldFil
 // restatement in place.
 func assertLegacyTierFilterUnchanged(t *testing.T, query string) {
 	t.Helper()
-	// The exact filter poolDemandMigrationFilterJQ(1) renders into
-	// poolDemandFirstRowFunctionScript, brackets and limit slice included. The
-	// query is compared with the sh -c single-quote escaping undone, so the pin
-	// holds the jq PROGRAM rather than the quoting of the shell wrapper around it.
-	const wantFilter = `jq '[.[] | select(((.metadata["gc.routed_to"] // "") == "") and ((.metadata["gc.workflow_expanded"] // "") != "true"))] | .[:1]'`
+	// The exact filter poolDemandMigrationFilterJQ(0) renders into
+	// poolDemandFirstRowFunctionScript. The park-label stage and the one-row
+	// slice follow it in a second jq command (poolDemandLabelFilterJQ, whose
+	// agreement with the Go predicate is pinned in internal/config). The query
+	// is compared with the sh -c single-quote escaping undone, so the pin holds
+	// the jq PROGRAM rather than the quoting of the shell wrapper around it.
+	const wantFilter = `jq '[.[] | select(((.metadata["gc.routed_to"] // "") == "") and ((.metadata["gc.workflow_expanded"] // "") != "true"))]' 2>/dev/null); r=$(printf "%s" "$r" | jq -c `
 	if !strings.Contains(unescapeShellSingleQuotes(query), wantFilter) {
 		t.Fatalf("the legacy workflow tier's post-filter is no longer exactly\n  %s\nso the Go mirror in legacyWorkflowTierServes is unpinned. Re-derive the mirror against the new filter, then update this pin.\nGenerated query:\n%s", wantFilter, query)
 	}
