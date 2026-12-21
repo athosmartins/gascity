@@ -269,8 +269,9 @@ func reusablePoolSessionInfo(bp *agentBuildParams, cfgAgent *config.Agent, templ
 // (sleep_reason=city-stop) of a template with min_active_sessions>0, and only
 // while the sessions already taken for this template this tick are fewer than
 // the minimum. That is the set ComputeAwakeSet revives with the "min-active"
-// reason (cityStopPoolBeads), so the session is both desired and woken, never
-// desired-but-cold.
+// reason (cityStopPoolBeads), so the session is both desired and woken. With
+// more parked sessions than the minimum the two can pick different ones: reuse
+// orders by creation time, ComputeAwakeSet by ID.
 //
 // Without this the reboot planned a fresh session next to the asleep one, the
 // asleep one fell out of desiredState and was swept as "no assigned work", and
