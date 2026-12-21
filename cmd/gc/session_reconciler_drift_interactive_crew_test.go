@@ -60,7 +60,7 @@ func setupCrewDrift(
 	session := env.createSessionBead(tp.SessionName, tp.TemplateName)
 	env.markSessionActive(&session)
 
-	currentCfg := sessionCoreConfigForHash(tp, session)
+	currentCfg := sessionCoreConfigForHashInfo(tp, env.sessionInfo(session.ID))
 	oldCfg := mutate(currentCfg)
 	started := runtime.CoreFingerprint(oldCfg)
 	if started == runtime.CoreFingerprint(currentCfg) {

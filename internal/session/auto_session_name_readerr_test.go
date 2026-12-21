@@ -29,7 +29,7 @@ func TestAutoSessionNameKeepsRoleWhenUniquenessReadFails(t *testing.T) {
 	const template = "gate-reviewer-remote-mini16"
 	const beadID = "ga-wisp-0jusjb"
 	store := listFailStore{Store: beads.NewMemStore(), err: errors.New("dolt: i/o timeout")}
-	mgr := NewManager(store, runtime.NewFake())
+	mgr := NewManagerWithOptions(store, runtime.NewFake())
 
 	got := mgr.autoSessionName(template, beadID)
 
@@ -62,7 +62,7 @@ func TestAutoSessionNameFallsBackWhenNameIsHeld(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("seed holder: %v", err)
 	}
-	mgr := NewManager(store, runtime.NewFake())
+	mgr := NewManagerWithOptions(store, runtime.NewFake())
 
 	if got, want := mgr.autoSessionName(template, beadID), sessionNameFor(beadID); got != want {
 		t.Fatalf("autoSessionName with the readable name held = %q, want legacy %q", got, want)
@@ -71,7 +71,7 @@ func TestAutoSessionNameFallsBackWhenNameIsHeld(t *testing.T) {
 
 // And the plain case keeps working: a free readable name is used.
 func TestAutoSessionNameUsesReadableWhenFree(t *testing.T) {
-	mgr := NewManager(beads.NewMemStore(), runtime.NewFake())
+	mgr := NewManagerWithOptions(beads.NewMemStore(), runtime.NewFake())
 	if got, want := mgr.autoSessionName("gate-reviewer-remote-mini16", "ga-wisp-0jusjb"), "gate-reviewer-remote-mini16-gawisp0jusjb"; got != want {
 		t.Fatalf("autoSessionName = %q, want %q", got, want)
 	}
