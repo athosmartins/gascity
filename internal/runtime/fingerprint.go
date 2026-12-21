@@ -538,6 +538,49 @@ func CoreFingerprintDriftFieldsFromJSON(storedJSON string, current Config) []str
 	return diffBreakdownFields(storedFields, CoreFingerprintBreakdown(current).Fields)
 }
 
+// ScriptsCopyRelDst is the RelDst of the CopyFiles entry that stages the city
+// scripts/ tree into a session workdir (see cmd/gc/template_resolve.go; keep
+// the two in sync).
+const ScriptsCopyRelDst = ".gc/scripts"
+
+// ConfigDriftIsCopyEntryContentOnly reports whether the only drift between the
+// stored breakdown and current is the content hash of the probed CopyFiles entry
+// at relDst. Any other drifted field, any entry added, removed or changed, and
+// any stored breakdown that is empty, legacy or unreadable answers false. It
+// changes no fingerprint input, so no stored hash is invalidated.
+func ConfigDriftIsCopyEntryContentOnly(storedJSON string, current Config, relDst string) bool {
+	storedFields, storedCopy, isV1 := parseStoredBreakdown(storedJSON)
+	if !isV1 || len(storedFields) == 0 {
+		return false
+	}
+	currentBd := CoreFingerprintBreakdown(current)
+	drifted := diffBreakdownFields(storedFields, currentBd.Fields)
+	if len(drifted) != 1 || drifted[0] != "CopyFiles" || len(storedCopy) != len(currentBd.CopyFiles) {
+		return false
+	}
+	byDst := make(map[string]BreakdownCopyEntry, len(storedCopy))
+	for _, e := range storedCopy {
+		byDst[e.RelDst] = e
+	}
+	changed := false
+	for _, cur := range currentBd.CopyFiles {
+		old, ok := byDst[cur.RelDst]
+		if !ok {
+			return false
+		}
+		// Same means same to the fingerprint: a probed entry folds its
+		// content hash, any other its source path.
+		if old.Probed == cur.Probed && ((cur.Probed && old.ContentHash == cur.ContentHash) || (!cur.Probed && old.Src == cur.Src)) {
+			continue
+		}
+		if cur.RelDst != relDst || !old.Probed || !cur.Probed {
+			return false
+		}
+		changed = true
+	}
+	return changed
+}
+
 // LogCoreFingerprintDrift writes diagnostic output when config-drift is
 // detected. The stored breakdown is supplied as a JSON-encoded string;
 // the renderer first attempts to decode it as a current-format
