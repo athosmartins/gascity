@@ -3305,6 +3305,16 @@ func sweepUndesiredPoolSessionBeads(
 		if isManualSessionInfo(info) || isNamedSessionInfo(info) {
 			continue
 		}
+		// ga-esorlre.6: pin_awake is the operator's durable "keep this session"
+		// (gc session pin), so it survives this sweep. The sweep closed a pinned
+		// crew's bead 8 min after a boot as "no assigned work" and took the
+		// conversation armed on it. Unpin makes it sweepable again.
+		//
+		// vazio → not pinned, swept as before; falhou/ilegível → any value other
+		// than "true" is not a pin, swept as before.
+		if sessionPinnedAwakeInfo(info) {
+			continue
+		}
 		// Don't sweep beads that the reconciler still considers "start
 		// requested" — their work assignment window hasn't opened. The
 		// pending_create_claim lease mirrors the reconciler's recovery model:
