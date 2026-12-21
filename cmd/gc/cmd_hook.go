@@ -263,6 +263,7 @@ func cmdHookWithOptions(args []string, opts hookCommandOptions, stdout, stderr i
 	if agentName == "" {
 		agentName = os.Getenv("GC_AGENT")
 	}
+	bareAgentName := agentName
 	sessionTemplateContext := false
 	if len(args) == 0 {
 		template := strings.TrimSpace(os.Getenv("GC_TEMPLATE"))
@@ -334,6 +335,15 @@ func cmdHookWithOptions(args []string, opts hookCommandOptions, stdout, stderr i
 	}
 
 	a, ok := resolveAgentIdentity(cfg, agentName, currentRigContext(cfg))
+	// ga-f9zou: with no argument, a rig-qualified GC_TEMPLATE
+	// ("rig/crew-name") does not resolve for an agent configured without a dir,
+	// although the session's own GC_ALIAS/GC_AGENT name does.
+	if !ok && sessionTemplateContext && bareAgentName != "" && bareAgentName != agentName {
+		if ba, bok := resolveAgentIdentity(cfg, bareAgentName, currentRigContext(cfg)); bok {
+			a, ok = ba, true
+			agentName = bareAgentName
+		}
+	}
 	if !ok {
 		// Pool instances run with GC_AGENT/GC_ALIAS set to their per-instance name
 		// (e.g. "rig/polecat-adhoc-<hash>") which is not a config entry — only the
