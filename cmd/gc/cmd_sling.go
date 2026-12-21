@@ -777,6 +777,17 @@ func (r cliBeadRouter) Route(_ context.Context, req sling.RouteRequest) error {
 	if err := store.SetMetadata(req.BeadID, beadmeta.RoutedToMetadataKey, routedTo); err != nil {
 		return fmt.Errorf("setting gc.routed_to on %s: %w", req.BeadID, err)
 	}
+	// A nil from SetMetadata is not proof the write stuck (ga-66wc), so read the
+	// bead back from the store that took the write: under a graph binding a wisp
+	// root lives in req.Store, not in deps.Store.
+	// vazio → gc.routed_to absent or different: Route fails, the write did not take effect; falhou/ilegível → Route fails as unverified.
+	written, err := store.Get(req.BeadID)
+	if err != nil {
+		return fmt.Errorf("verifying gc.routed_to on %s after write: %w", req.BeadID, err)
+	}
+	if got := written.Metadata[beadmeta.RoutedToMetadataKey]; got != routedTo {
+		return fmt.Errorf("gc.routed_to write on %s did not take effect (wrote %q, read back %q)", req.BeadID, routedTo, got)
+	}
 	return nil
 }
 

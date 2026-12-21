@@ -770,6 +770,86 @@ func TestCliBeadRouterAllowsCityTargetFromCityStore(t *testing.T) {
 	}
 }
 
+// swallowMetadataStore reports success on a SetMetadata of swallowKey without
+// writing it: the outcome ga-66wc is about, where `gc sling` printed success
+// while gc.routed_to stayed unset.
+type swallowMetadataStore struct {
+	beads.Store
+	swallowKey string
+}
+
+func (s *swallowMetadataStore) SetMetadata(id, key, value string) error {
+	if key == s.swallowKey {
+		return nil
+	}
+	return s.Store.SetMetadata(id, key, value)
+}
+
+// routeReadFailStore accepts writes and fails every Get with getErr.
+type routeReadFailStore struct {
+	beads.Store
+	getErr error
+}
+
+func (s *routeReadFailStore) Get(string) (beads.Bead, error) {
+	return beads.Bead{}, s.getErr
+}
+
+func routeVerifyFixture(t *testing.T) (*beads.MemStore, string) {
+	t.Helper()
+	store := beads.NewMemStore()
+	created, err := store.Create(beads.Bead{Title: "work", Type: "task", Status: "open"})
+	if err != nil {
+		t.Fatalf("seed bead: %v", err)
+	}
+	return store, created.ID
+}
+
+func TestCliBeadRouterDetectsSilentRoutedToWriteFailure(t *testing.T) {
+	inner, id := routeVerifyFixture(t)
+	router := cliBeadRouter{deps: &slingDeps{
+		Store: &swallowMetadataStore{Store: inner, swallowKey: "gc.routed_to"},
+	}}
+
+	err := router.Route(context.Background(), sling.RouteRequest{BeadID: id, Target: "mayor"})
+	if err == nil {
+		t.Fatal("Route() = nil, want an error for the gc.routed_to write that did not stick")
+	}
+	for _, want := range []string{id, "gc.routed_to", "did not take effect"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("Route() error = %q, want it to contain %q", err, want)
+		}
+	}
+}
+
+func TestCliBeadRouterReportsUnverifiableRoutedToWrite(t *testing.T) {
+	inner, id := routeVerifyFixture(t)
+	getErr := errors.New("store unavailable")
+	router := cliBeadRouter{deps: &slingDeps{
+		Store: &routeReadFailStore{Store: inner, getErr: getErr},
+	}}
+
+	err := router.Route(context.Background(), sling.RouteRequest{BeadID: id, Target: "mayor"})
+	if !errors.Is(err, getErr) {
+		t.Fatalf("Route() = %v, want it to wrap the read error", err)
+	}
+	if strings.Contains(err.Error(), "did not take effect") {
+		t.Errorf("Route() error = %q, a failed read must not be reported as a lost write", err)
+	}
+}
+
+// A --formula wisp root lives in the store the request names, not in the work
+// store, so the write has to be verified there.
+func TestCliBeadRouterVerifiesRoutedToInTheRequestStore(t *testing.T) {
+	graph, id := routeVerifyFixture(t)
+	router := cliBeadRouter{deps: &slingDeps{Store: beads.NewMemStore()}}
+
+	err := router.Route(context.Background(), sling.RouteRequest{BeadID: id, Target: "mayor", Store: graph})
+	if err != nil {
+		t.Fatalf("Route() = %v, want nil: the write landed in the request store", err)
+	}
+}
+
 func TestDoSlingFormulaToAgent(t *testing.T) {
 	runner := newFakeRunner()
 	sp := runtime.NewFake()
@@ -1959,6 +2039,9 @@ func installCaptureBdRunner(t *testing.T) *[]bdInvocation {
 	t.Cleanup(func() { beadsExecCommandRunnerWithEnv = orig })
 
 	calls := &[]bdInvocation{}
+	// Metadata written through `bd update`, so `bd show` can return it the way
+	// bd does: the router reads gc.routed_to back after writing it.
+	written := map[string]map[string]string{}
 	beadsExecCommandRunnerWithEnv = func(env map[string]string) beads.CommandRunner {
 		snap := maps.Clone(env)
 		return func(dir, name string, args ...string) ([]byte, error) {
@@ -1975,8 +2058,24 @@ func installCaptureBdRunner(t *testing.T) *[]bdInvocation {
 				}
 				return []byte(fmt.Sprintf(`{"id":"FE-abc","title":%q,"status":"open","issue_type":"task","created_at":"2026-04-22T00:00:00Z","assignee":"","from":"","parent":"","ref":"","needs":null,"description":"","labels":null}`, title)), nil
 			case len(args) >= 2 && args[0] == "update" && args[1] == "--json":
+				for i := 3; i+1 < len(args); i++ {
+					if args[i] != "--set-metadata" {
+						continue
+					}
+					if key, value, ok := strings.Cut(args[i+1], "="); ok {
+						if written[args[2]] == nil {
+							written[args[2]] = map[string]string{}
+						}
+						written[args[2]][key] = value
+					}
+				}
 				return []byte(`{}`), nil
 			case len(args) >= 2 && args[0] == "show" && args[1] == "--json":
+				if len(args) > 2 && written[args[2]] != nil {
+					return json.Marshal([]map[string]any{{
+						"id": args[2], "status": "open", "issue_type": "task", "metadata": written[args[2]],
+					}})
+				}
 				return nil, fmt.Errorf("issue not found")
 			case len(args) >= 2 && args[0] == "list" && args[1] == "--json":
 				return []byte(`[]`), nil
