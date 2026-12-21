@@ -47,8 +47,15 @@ func TestLegacyEphemeralPoolDemandShellRouteScopedExcludesDispatchHoldLabels(t *
 
 func TestEphemeralAssignedReadyProbeScriptDoesNotExcludeDispatchHoldLabels(t *testing.T) {
 	got := ephemeralAssignedReadyProbeScript("cand", QueryTopology{})
-	if strings.Contains(got, "--exclude-label") || strings.Contains(got, ".labels") {
+	if strings.Contains(got, "--exclude-label") {
 		t.Errorf("ephemeralAssignedReadyProbeScript() = %q, assignee-scoped tier must stay hold-transparent", got)
+	}
+	// The script does read .labels (assignedVetoSelectJQ); what it must not read
+	// is a dispatch hold.
+	for _, label := range beadmeta.DispatchHoldLabels {
+		if strings.Contains(got, label) {
+			t.Errorf("ephemeralAssignedReadyProbeScript() = %q, must stay transparent to hold label %q", got, label)
+		}
 	}
 }
 

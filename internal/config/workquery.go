@@ -512,10 +512,11 @@ func assignedInProgressTierCommand(shellVar string, topo QueryTopology) string {
 	return assignedInProgressTierCommandWithLimit(shellVar, topo, 1)
 }
 
-// assignedInProgressCandidatesTierCommand is the bounded second read used only
+// assignedInProgressCandidatesTierCommand is the second read, capped at 20 rows
+// after filtering, used only
 // after the stock one-row recovery tier has identified a graph workflow root.
-// This preserves that tier's byte and fail-open contracts while preventing the
-// root from hiding another in-progress step owned by the same session.
+// It keeps that tier's fail-open contract while preventing the root from hiding
+// another in-progress step owned by the same session.
 func assignedInProgressCandidatesTierCommand(shellVar string, topo QueryTopology) string {
 	return assignedInProgressTierCommandWithLimit(shellVar, topo, 20)
 }
@@ -526,8 +527,9 @@ func assignedInProgressTierCommandWithLimit(shellVar string, topo QueryTopology,
 	if fed {
 		reader = gcReadyCommand + ` --status in_progress`
 	}
-	return `r=$(` + reader + ` --assignee="$` + shellVar + `" --json --limit=` + strconv.Itoa(limit) +
-		readyReaderStderrSink(fed) + `)` + readyReaderFailurePropagation(fed) + `; `
+	return `r=$(` + reader + ` --assignee="$` + shellVar + `" --json --limit=0` +
+		readyReaderStderrSink(fed) + `)` + readyReaderFailurePropagation(fed) + `; ` +
+		assignedVetoShell(limit)
 }
 
 // standardAssignedInProgressWorkQueryScript is the crash-recovery tier.
@@ -580,8 +582,8 @@ func standardAssignedInProgressWorkQueryScript(topo QueryTopology) string {
 // ephemeralAssignedReadyProbeScript here and filterReadyByAssignee in
 // cmd/gc/dispatch_control_ready.go — stay hold-transparent by design so a held
 // assignment still keeps its owner visible to demand and recovery accounting.
-// Those callers pass checkHold=false, which omits every `.labels` reference
-// from the generated script — TestEphemeralAssignedReadyProbeScriptDoesNotExcludeDispatchHoldLabels
+// Those callers pass checkHold=false, which omits the dispatch-hold check from
+// the generated script — TestEphemeralAssignedReadyProbeScriptDoesNotExcludeDispatchHoldLabels
 // pins the omission, not just the outcome.
 //
 // Enrichment is fail-open: a failed or unparseable `bd show` / `bd list`
@@ -695,12 +697,14 @@ func inProgressBlockedByEnrichmentScriptWithServeAction(federated bool, checkHol
 
 // assignedReadyTierCommand is the assigned-ready read for one identity: the
 // pre-assigned tier, and the tier a graph step assigned to this worker arrives
-// on. It is one of the four ready reads the federation swap covers.
+// on. It is one of the four ready reads the federation swap covers. It reads the
+// assignee's whole ready set, applies assignedVetoShell and serves one row.
 func assignedReadyTierCommand(shellVar string, topo QueryTopology) string {
 	fed := topo.FederatedReady
 	return `r=$(` + readyReaderCommand(fed) + bdReadyIncludeEphemeralArg(topo.includeEphemeralReady()) +
-		` --assignee="$` + shellVar + `" --json --limit=1` + readyReaderStderrSink(fed) + `)` +
-		readyReaderFailurePropagation(fed) + `; `
+		` --assignee="$` + shellVar + `" --json --limit=0` + readyReaderStderrSink(fed) + `)` +
+		readyReaderFailurePropagation(fed) + `; ` +
+		assignedVetoShell(1)
 }
 
 func standardAssignedReadyWorkQueryScript(topo QueryTopology) string {
@@ -789,7 +793,7 @@ func legacyControlAssignedReadyWorkQueryScript(topo QueryTopology) string {
 // re-served on every hook tick (ga-qjozkw).
 func ephemeralAssignedInProgressProbeScript(shellVar string, topo QueryTopology) string {
 	_ = topo
-	filter := `[.[] | select((.assignee // "") == $id)` + excludeHoldLabelsJQClause() + `] | .[:1]`
+	filter := `[.[] | select((.assignee // "") == $id)` + excludeHoldLabelsJQClause() + ` | ` + assignedVetoSelectJQ() + `] | .[:1]`
 	// federated=false: this row comes from `bd query`, which never carries a
 	// resolved blocked_by, so the carried-lookup branch would only ever fall
 	// through to bd show — skip straight to it. checkHold=false: the filter
@@ -805,7 +809,7 @@ func ephemeralAssignedInProgressProbeScript(shellVar string, topo QueryTopology)
 
 func ephemeralAssignedInProgressProbeScriptDeferringGraphAnchor(shellVar string, topo QueryTopology) string {
 	_ = topo
-	baseFilter := `[.[] | select((.assignee // "") == $id)` + excludeHoldLabelsJQClause() + `]`
+	baseFilter := `[.[] | select((.assignee // "") == $id)` + excludeHoldLabelsJQClause() + ` | ` + assignedVetoSelectJQ() + `]`
 	return ephemeralStatusSnapshotShell("gc_open_ephemeral_in_progress", "in_progress") +
 		`r=$(printf "%s" "$gc_open_ephemeral_in_progress" | jq --arg id "$` + shellVar + `" ` + shellquote.Quote(baseFilter+` | .[:1]`) + ` 2>/dev/null); ` +
 		`if [ -n "$r" ] && [ "$r" != "[]" ]; then ` +
@@ -832,14 +836,17 @@ func ephemeralAssignedInProgressProbeScriptDeferringGraphAnchor(shellVar string,
 // so a step whose dependencies have since all closed is still reachable —
 // see ephemeralReadyDependencyCandidateFilterJQ. The enrichment call passes
 // checkHold=false: this is an assignee-scoped existence probe, not the
-// in_progress work-serving gate, so it must stay hold-transparent (ga-5736js;
-// pinned by TestEphemeralAssignedReadyProbeScriptDoesNotExcludeDispatchHoldLabels).
+// in_progress work-serving gate, so it must stay transparent to the dispatch
+// holds (ga-5736js; pinned by
+// TestEphemeralAssignedReadyProbeScriptDoesNotExcludeDispatchHoldLabels). The
+// assignment vetoes of assignedVetoSelectJQ do apply.
 func ephemeralAssignedReadyProbeScript(shellVar string, topo QueryTopology) string {
 	if topo.includeEphemeralReady() {
 		return ""
 	}
-	fastFilter := legacyEphemeralReadyFilterJQ(`select((.assignee // "") == $id)`, 1, false)
-	slowFilter := ephemeralReadyDependencyCandidateFilterJQ(`select((.assignee // "") == $id)`, 1, false)
+	selector := `select((.assignee // "") == $id) | ` + assignedVetoSelectJQ()
+	fastFilter := legacyEphemeralReadyFilterJQ(selector, 1, false)
+	slowFilter := ephemeralReadyDependencyCandidateFilterJQ(selector, 1, false)
 	return ephemeralStatusSnapshotShell("open_ephemeral", "open") +
 		`r=$(printf "%s" "$open_ephemeral" | jq --arg id "$` + shellVar + `" ` + shellquote.Quote(fastFilter) + ` 2>/dev/null); ` +
 		`[ -n "$r" ] && [ "$r" != "[]" ] && printf "%s" "$r" && exit 0; ` +

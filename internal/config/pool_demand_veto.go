@@ -28,7 +28,7 @@ var (
 		"story:needs-approval",
 		"story:epic",
 		"needs:engine-window",
-		"pilot:no-auto-dispatch",
+		pilotNoAutoDispatchLabel,
 		"story:blocked",
 		"delivery:partial",
 		"scope:needs-review",
@@ -54,7 +54,7 @@ var (
 	// blocked: and blocked-reason: are listed separately on purpose: a bare
 	// "blocked" prefix would sweep in unrelated labels such as blocked-by:.
 	poolDemandVetoLabelPrefixes = []string{
-		"pool:refused",
+		poolRefusedLabelPrefix,
 		"pilot:refused-reason:",
 		"pilot:text-veto",
 		"blocked:",
@@ -77,6 +77,9 @@ const (
 
 	pilotHeldLabel       = "pilot:held"
 	pilotHeldUntilPrefix = "pilot:held-until:"
+
+	poolRefusedLabelPrefix   = "pool:refused"
+	pilotNoAutoDispatchLabel = "pilot:no-auto-dispatch"
 )
 
 // VetoesBead reports whether a bead's title or labels park it out of pool
@@ -146,17 +149,52 @@ func poolDemandLabelFilterJQ(limit int) string {
 	conds = append(conds, `(startswith(`+strconv.Quote(poolDemandNextActionPrefix)+`) and (test(`+
 		strconv.Quote(`(`+strings.Join(poolDemandBuildNextActionSuffixes, "|")+`)$`)+`) | not))`)
 
-	held := `. == ` + strconv.Quote(pilotHeldLabel) + ` or startswith(` + strconv.Quote(pilotHeldUntilPrefix) + `)`
 	filter := `[.[]` +
 		` | select(((.title // "") | test(` + strconv.Quote(poolDemandEpicTitlePattern) + `; "i")) | not)` +
 		` | select(([ (.labels // [])[] | select(` + strings.Join(conds, " or ") + `) ] | length) == 0)` +
-		` | select((([ (.labels // [])[] | select(` + held + `) ] | length) == 0) or ` +
-		`([ (.labels // [])[] | select(startswith(` + strconv.Quote(pilotHeldUntilPrefix) + `)) | ltrimstr(` + strconv.Quote(pilotHeldUntilPrefix) + `) | tonumber? ] | length > 0 and max < (now | floor)))` +
+		` | ` + pilotHoldSelectJQ() +
 		`]`
 	if limit > 0 {
 		filter += ` | .[:` + strconv.Itoa(limit) + `]`
 	}
 	return shellquote.Join([]string{"jq", "-c", filter})
+}
+
+// pilotHoldSelectJQ renders the jq select() that keeps a row unless it carries a
+// live Pilot hold. Same reading as VetoesBead: the latest readable
+// pilot:held-until: stamp decides, and a hold with none stays a hold.
+func pilotHoldSelectJQ() string {
+	held := `. == ` + strconv.Quote(pilotHeldLabel) + ` or startswith(` + strconv.Quote(pilotHeldUntilPrefix) + `)`
+	return `select((([ (.labels // [])[] | select(` + held + `) ] | length) == 0) or ` +
+		`([ (.labels // [])[] | select(startswith(` + strconv.Quote(pilotHeldUntilPrefix) + `)) | ltrimstr(` + strconv.Quote(pilotHeldUntilPrefix) + `) | tonumber? ] | length > 0 and max < (now | floor)))`
+}
+
+// assignedVetoSelectJQ renders the narrow veto of the assignee-scoped tiers
+// ("may this session resume or start the bead already assigned to it?"): a
+// worker's refusal (pool:refused*), a live Pilot hold, and the standing
+// pilot:no-auto-dispatch reservation.
+//
+// The other pool vetoes (the exact park labels, blocked:, blocked-reason:,
+// next-action:, gate:needs-human, pilot:refused-reason:, pilot:text-veto and the
+// EPIC title) mean "no NEW claimant" and must stay out: a session that parks its
+// own bead would otherwise stop seeing it and claim a second one (ga-hiz5d).
+func assignedVetoSelectJQ() string {
+	return `select(([ (.labels // [])[] | select(startswith(` + strconv.Quote(poolRefusedLabelPrefix) + `) or . == ` +
+		strconv.Quote(pilotNoAutoDispatchLabel) + `) ] | length) == 0) | ` + pilotHoldSelectJQ()
+}
+
+// assignedVetoShell drops the vetoed rows from $r and keeps the first limit
+// survivors. The reader must be unbounded: slicing before the filter lets a
+// vetoed head hide the work behind it.
+//
+// Unlike poolDemandVetoShell it does not exit on a jq failure. These tiers keep
+// the stock crash-recovery contract: output jq cannot read as an array is passed
+// on unchanged, so a log-prefixed bd stdout never drops a session's own claim.
+func assignedVetoShell(limit int) string {
+	filter := `if type == "array" then [.[] | ` + assignedVetoSelectJQ() + `] | .[:` + strconv.Itoa(limit) + `] ` +
+		`else error("not an array") end`
+	// vazio → $r becomes [] (or stays empty) and the tier falls through; falhou/ilegível → $r keeps the reader's bytes.
+	return `r_kept=$(printf "%s" "$r" | ` + shellquote.Join([]string{"jq", "-c", filter}) + ` 2>/dev/null) && r="$r_kept"; `
 }
 
 // poolDemandVetoShell assigns dst the unparked rows of $src. A jq failure exits
