@@ -82,6 +82,9 @@ func buildAwakeInputFromReconcilerWithObservationErrors(
 			Suspended:         isAgentEffectivelySuspendedWith(cfg, cityPath, a, suspState),
 			SleepAfterIdle:    parseSleepDuration(a.SleepAfterIdle),
 			MinActiveSessions: a.EffectiveMinActiveSessions(),
+			// max_active_sessions == 1 and no namepool: every session bead of
+			// this template is the same canonical identity (ga-b41wn).
+			SingletonIdentity: a.UsesCanonicalSingletonPoolIdentity(),
 		}
 		if len(a.DependsOn) > 0 {
 			agent.DependsOn = a.DependsOn
