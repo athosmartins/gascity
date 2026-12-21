@@ -119,6 +119,9 @@ type TemplateParams struct {
 	// (EffectiveSessionProvider naming one not in the builtin switch) can opt
 	// into nudge-fallback delivery. Nil when no city is bound (p.city == nil).
 	CityRuntimes map[string]config.DiscoveredRuntime
+	// HybridExecMatch is hybridExecMatch of the city: the session-name substring
+	// the hybrid provider routes to its exec script, "" when there is none.
+	HybridExecMatch string
 	// DependencyOnly marks a realized cold slot kept only so dependency wake
 	// has something concrete to wake even when pool check wants zero.
 	DependencyOnly bool
@@ -760,6 +763,7 @@ func resolveTemplate(p *agentBuildParams, cfgAgent *config.Agent, qualifiedName 
 	params.EffectiveSessionProvider = effectiveSessionProvider(cfgAgent.Session, p.sessionProvider)
 	if p.city != nil {
 		params.CityRuntimes = p.city.Runtimes
+		params.HybridExecMatch = hybridExecMatch(p.city.Session)
 	}
 	return params, nil
 }
@@ -921,7 +925,8 @@ func templateParamsToConfigWithDelivery(tp TemplateParams) (runtime.Config, prom
 	// a first-turn delivery mechanism. Without argv/flag/nudge delivery, freshly
 	// spawned workers sit idle at the provider prompt. The routing policy lives
 	// in the pure promptDelivery derivation.
-	delivery, err := promptDelivery(tp.Prompt, tp.IsACP, tp.ResolvedProvider, tp.Hints.Nudge, tp.EffectiveSessionProvider, tp.CityRuntimes)
+	deliveryRuntime := promptDeliveryRuntime(tp.EffectiveSessionProvider, tp.HybridExecMatch, tp.SessionName)
+	delivery, err := promptDelivery(tp.Prompt, tp.IsACP, tp.ResolvedProvider, tp.Hints.Nudge, deliveryRuntime, tp.CityRuntimes)
 	configuredMode := "arg"
 	switch {
 	case tp.IsACP:
@@ -939,6 +944,11 @@ func templateParamsToConfigWithDelivery(tp TemplateParams) (runtime.Config, prom
 		logOversizedPromptDelivery(slog.Default().Warn,
 			"startup prompt exceeds argv-safety threshold; falling back to nudge delivery",
 			tp, configuredMode, "nudge-fallback")
+	}
+	if delivery.ArgvNearLimit {
+		logOversizedPromptDelivery(slog.Default().Warn,
+			"startup prompt is near or above the Linux single-argument limit and this path has no other delivery; a Linux host may refuse the start",
+			tp, configuredMode, "argv")
 	}
 	promptSuffix := delivery.PromptSuffix
 	promptFlag := delivery.PromptFlag

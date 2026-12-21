@@ -49,6 +49,23 @@ type promptDeliveryResult struct {
 	// through a different mechanism than its configured prompt mode would
 	// otherwise select.
 	OversizedFallback bool
+	// ArgvNearLimit reports that a prompt left in argv on an argv-only path is
+	// at or above maxPromptSuffixQuotedBytes: a Linux host may refuse to start it.
+	ArgvNearLimit bool
+}
+
+// hybridExecLegRuntime is the delivery-runtime name of a session that the hybrid
+// provider routes to its exec script. It is not a selectable runtime name.
+const hybridExecLegRuntime = "hybrid/exec"
+
+// promptDeliveryRuntime returns the runtime whose delivery rules apply to the
+// named session. The hybrid provider's legs differ, so for "hybrid" the answer
+// depends on the session name: execMatch is hybridExecMatch of the city.
+func promptDeliveryRuntime(effectiveProvider, execMatch, sessionName string) string {
+	if strings.TrimSpace(effectiveProvider) == "hybrid" && hybridNameGoesRemote(execMatch, sessionName) {
+		return hybridExecLegRuntime
+	}
+	return effectiveProvider
 }
 
 // promptDeliverySupport classifies how a runtime can absorb a prompt that is
@@ -69,6 +86,10 @@ const (
 	// it delivers over its own protocol post-launch), so the size guard does
 	// not apply to it at all.
 	promptDeliverySupportArgvSafe
+	// promptDeliverySupportArgvOnly means argv is the only way this path carries
+	// a first prompt: rerouting to the nudge would drop it, so it stays in argv
+	// at any size and a host that cannot take it fails the start.
+	promptDeliverySupportArgvOnly
 )
 
 // promptDeliverySupportFor confirms oversized-prompt support from the
@@ -100,12 +121,14 @@ func promptDeliverySupportFor(runtimeName string, packRuntimes map[string]config
 	// (k8s/provider.go:310,409).
 	case "k8s":
 		return promptDeliverySupportNudgeFallback
-	// hybrid routes per session name to tmux or to its remote leg (k8s, or the
-	// exec script named by remote_exec) and delegates Nudge to whichever it
-	// routed to (hybrid/hybrid.go:97); every leg is nudge-capable (an exec
-	// script handles any non-empty nudge, see exec-session-provider.md).
+	// hybrid's tmux and k8s legs both deliver cfg.Nudge after start. Its exec
+	// leg is named hybridExecLegRuntime (see promptDeliveryRuntime).
 	case "hybrid":
 		return promptDeliverySupportNudgeFallback
+	// The exec start sends no post-start Nudge: cfg.Nudge only travels in the
+	// start JSON, and a script may ignore it there.
+	case hybridExecLegRuntime:
+		return promptDeliverySupportArgvOnly
 	case "t3bridge":
 		return promptDeliverySupportArgvSafe
 	default:
@@ -136,6 +159,7 @@ var errOversizedPromptUnsupportedRuntime = errors.New("startup prompt exceeds ar
 // maxPromptSuffixRawBytes / maxPromptSuffixQuotedBytes) is routed by
 // runtimeName instead: an argv-safe runtime proceeds normally, a
 // nudge-fallback runtime reroutes through the nudge (OversizedFallback=true),
+// an argv-only path keeps it in argv (ArgvNearLimit reports a Linux risk),
 // and any other runtime hard-fails with errOversizedPromptUnsupportedRuntime
 // before the caller can construct a runtime.Config or call Provider.Start —
 // the error names the effective runtime and byte counts/limits, never prompt
@@ -173,6 +197,9 @@ func promptDelivery(prompt string, isACP bool, rp *config.ResolvedProvider, nudg
 			// Falls through to normal argv delivery below: this runtime
 			// never carries the prompt through a size-limited argv, so the
 			// guard does not apply to it.
+		case promptDeliverySupportArgvOnly:
+			// Falls through too: there is no other mechanism on this path.
+			res.ArgvNearLimit = len(suffix) >= maxPromptSuffixQuotedBytes
 		case promptDeliverySupportNudgeFallback:
 			res.Nudge = prependStartupPromptToNudge(prompt, nudge)
 			res.Delivered = true

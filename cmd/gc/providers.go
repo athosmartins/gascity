@@ -1304,23 +1304,47 @@ func newHybridProvider(sc config.SessionConfig, cityName, cityPath string) (runt
 		}
 		remote = k8s
 	}
-	pattern := sc.RemoteMatch
-	if v := os.Getenv("GC_HYBRID_REMOTE_MATCH"); v != "" {
-		pattern = v
-	}
+	pattern := hybridRemoteMatch(sc)
 	return sessionhybrid.New(local, remote, func(name string) bool {
-		return pattern != "" && strings.Contains(name, pattern)
+		return hybridNameGoesRemote(pattern, name)
 	}), nil
+}
+
+// hybridRemoteMatch returns the session-name substring the hybrid provider
+// routes to its remote side.
+func hybridRemoteMatch(sc config.SessionConfig) string {
+	if v := os.Getenv("GC_HYBRID_REMOTE_MATCH"); v != "" {
+		return v
+	}
+	return sc.RemoteMatch
+}
+
+func hybridNameGoesRemote(pattern, name string) bool {
+	return pattern != "" && strings.Contains(name, pattern)
+}
+
+// hybridExecMatch returns the remote-match substring when the hybrid provider's
+// remote side is an exec script, or "" when there is no exec leg.
+func hybridExecMatch(sc config.SessionConfig) string {
+	if hybridRemoteExecScript(sc) == "" {
+		return ""
+	}
+	return hybridRemoteMatch(sc)
 }
 
 // hybridRemoteExecScript returns the session script that backs the hybrid
 // provider's remote side, or "" when the remote side is k8s.
 func hybridRemoteExecScript(sc config.SessionConfig) string {
-	script := sc.RemoteExec
-	// empty → the config's remote_exec applies; both empty → the remote side stays k8s. A script that is
-	// missing or not executable is not checked here: it shows when used (Start fails; IsRunning reads false).
-	if v := os.Getenv("GC_HYBRID_REMOTE_EXEC"); v != "" {
-		script = v
+	// A blank env value (or a bare "exec:") is unset: the config's remote_exec applies; both blank → the
+	// remote side stays k8s. A script that is missing or not executable is not checked here: it shows when
+	// used (Start fails; IsRunning reads false).
+	if script := execScriptPath(os.Getenv("GC_HYBRID_REMOTE_EXEC")); script != "" {
+		return script
 	}
-	return strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(script), "exec:"))
+	return execScriptPath(sc.RemoteExec)
+}
+
+// execScriptPath strips blanks and an optional "exec:" prefix from a script setting.
+func execScriptPath(v string) string {
+	return strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(v), "exec:"))
 }
