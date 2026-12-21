@@ -1308,6 +1308,14 @@ var (
 	ambientNativeDoltOpenEnv                                = beads.AmbientNativeDoltOpenEnv
 )
 
+// recoverManagedBDCommandAllowed reports whether the reactive bd-failure retry
+// path may call recoverManagedBDCommand right now. It refuses while the
+// operator holds the managed Dolt (ga-3risy2, dolt_hold.go); a hold file that
+// cannot be read also refuses.
+func recoverManagedBDCommandAllowed(cityPath string) bool {
+	return !readManagedDoltHold(cityPath).Blocks()
+}
+
 var recoverManagedBDCommand = func(cityPath string) error {
 	script := gcBeadsBdScriptPath(cityPath)
 	overrides := cityRuntimeEnvMapForCity(cityPath)
@@ -1804,7 +1812,9 @@ func bdCommandRunnerWithManagedRetryErrContext(ctx context.Context, cityPath str
 		if !bdTransportRetryableError(cityPath, dir, env, err) {
 			return out, err
 		}
-		if bdTransportRecoverableError(cityPath, dir, env, err) {
+		// A held managed Dolt (ga-3risy2) is not recovered; the plain retry
+		// below still happens.
+		if bdTransportRecoverableError(cityPath, dir, env, err) && recoverManagedBDCommandAllowed(cityPath) {
 			if recErr := recoverManagedBDCommand(cityPath); recErr != nil {
 				return out, err
 			}
