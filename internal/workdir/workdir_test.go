@@ -292,6 +292,96 @@ func TestConfiguredRigNameMatchesSymlinkAliasPath(t *testing.T) {
 	}
 }
 
+func TestRoutingRigNameFallsBackToWorkDirWhenDirLess(t *testing.T) {
+	cityPath := t.TempDir()
+	rigPath := filepath.Join(cityPath, "whatsapp_automation")
+	if err := os.MkdirAll(rigPath, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Pool-template agents (wa-worker, ps-worker) are defined via
+	// agents/<name>/agent.toml with no `dir` field at all -- WorkDir is the
+	// only field carrying a real filesystem location, and it commonly
+	// points at a subdirectory of the rig (crew/worker), not the rig root
+	// itself.
+	got := RoutingRigName(cityPath, config.Agent{
+		Name:    "wa-worker",
+		WorkDir: filepath.Join(rigPath, "crew", "worker"),
+	}, []config.Rig{{Name: "whatsapp_automation", Path: rigPath}})
+	if got != "whatsapp_automation" {
+		t.Fatalf("RoutingRigName() = %q, want %q", got, "whatsapp_automation")
+	}
+}
+
+func TestRoutingRigNameWorkDirFallbackPicksMostSpecificRig(t *testing.T) {
+	cityPath := t.TempDir()
+	outerPath := filepath.Join(cityPath, "outer")
+	innerPath := filepath.Join(outerPath, "inner")
+	if err := os.MkdirAll(innerPath, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	got := RoutingRigName(cityPath, config.Agent{
+		Name:    "worker",
+		WorkDir: filepath.Join(innerPath, "crew", "worker"),
+	}, []config.Rig{
+		{Name: "outer", Path: outerPath},
+		{Name: "inner", Path: innerPath},
+	})
+	if got != "inner" {
+		t.Fatalf("RoutingRigName() = %q, want %q (most specific containing rig)", got, "inner")
+	}
+}
+
+func TestRoutingRigNameDirWinsOverWorkDir(t *testing.T) {
+	cityPath := t.TempDir()
+	rigs := []config.Rig{
+		{Name: "alpha", Path: filepath.Join(cityPath, "alpha")},
+		{Name: "beta", Path: filepath.Join(cityPath, "beta")},
+	}
+	// An agent that names its rig via Dir resolves exactly as
+	// ConfiguredRigName does; WorkDir is never consulted.
+	agent := config.Agent{Name: "a", Dir: "alpha", WorkDir: filepath.Join(rigs[1].Path, "crew", "x")}
+	if got := RoutingRigName(cityPath, agent, rigs); got != "alpha" {
+		t.Fatalf("RoutingRigName() = %q, want %q (Dir wins)", got, "alpha")
+	}
+}
+
+func TestConfiguredRigNameDirLessNoWorkDirStillEmpty(t *testing.T) {
+	got := ConfiguredRigName(t.TempDir(), config.Agent{Name: "city-scoped"}, []config.Rig{{Name: "demo", Path: "/anywhere"}})
+	if got != "" {
+		t.Fatalf("ConfiguredRigName() = %q, want empty for an agent with neither Dir nor WorkDir", got)
+	}
+	if got := RoutingRigName(t.TempDir(), config.Agent{Name: "city-scoped"}, []config.Rig{{Name: "demo", Path: "/anywhere"}}); got != "" {
+		t.Fatalf("RoutingRigName() = %q, want empty for an agent with neither Dir nor WorkDir", got)
+	}
+}
+
+// TestConfiguredRigNameDirLessAgentWithRigWorkDirStaysCityScoped pins the
+// contract every crew and pool-template agent in this city relies on: no dir
+// => city-scoped, EVEN IF work_dir lives inside a rig. Incident 2026-08-29
+// (ga-f7k65a): a work_dir fallback added to ConfiguredRigName flipped every
+// dir-less rig crew/pool to rig-scoped at a binary swap — session beads got
+// template "whatsapp_automation/wa-worker" while the configured agent stayed
+// "wa-worker", so every pending create expired unmatched (ghost slots all
+// night) and oracle-wa lost its identity match and looped create/drain 88x.
+// The fallback belongs to RoutingRigName (sling route guard only). This test
+// fails if anyone moves it back.
+func TestConfiguredRigNameDirLessAgentWithRigWorkDirStaysCityScoped(t *testing.T) {
+	cityPath := t.TempDir()
+	rigPath := filepath.Join(cityPath, "whatsapp_automation")
+	if err := os.MkdirAll(filepath.Join(rigPath, "crew", "worker"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	agent := config.Agent{Name: "wa-worker", WorkDir: filepath.Join(rigPath, "crew", "worker")}
+	rigs := []config.Rig{{Name: "whatsapp_automation", Path: rigPath}}
+	if got := ConfiguredRigName(cityPath, agent, rigs); got != "" {
+		t.Fatalf("ConfiguredRigName() = %q, want empty: a dir-less agent is city-scoped even with a rig work_dir (see incident note)", got)
+	}
+	// ...while the routing view of the same agent still sees the rig.
+	if got := RoutingRigName(cityPath, agent, rigs); got != "whatsapp_automation" {
+		t.Fatalf("RoutingRigName() = %q, want %q", got, "whatsapp_automation")
+	}
+}
+
 func TestSamePathUsesSharedPathNormalization(t *testing.T) {
 	a := "/private/tmp/gc-home"
 	b := "/tmp/gc-home"
