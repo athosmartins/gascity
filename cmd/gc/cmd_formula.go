@@ -514,28 +514,38 @@ func formulaSearchPathsForList(cfg *config.City) []string {
 
 // orderFormulaSearchPaths returns the formula search paths for dispatching
 // an order: the order's own scope (SearchPaths(a.Rig), which already
-// embeds the city layers beneath any rig-specific ones), plus the order's
-// own discovery layer appended last
-// (highest priority) so a same-named formula co-located with the order
-// still wins on a collision. a.FormulaLayer records where the ORDER FILE
-// was found (for name-collision precedence when the same order name
-// appears in multiple layers) — it is not the set of layers the order's
-// FORMULA may live in. Order dispatch used to conflate the two, searching
-// only a.FormulaLayer, so an order authored in one layer (e.g. the city's
-// own orders/) could never dispatch a formula shipped by a different
-// layer (e.g. an imported pack) even though gc formula list/show resolved
-// it fine (#4378).
+// embeds the city layers beneath any rig-specific ones), in the configured
+// lowest -> highest priority order, so an order resolves its formula exactly
+// like `gc formula show`, sling and convergence do.
+//
+// a.FormulaLayer records where the ORDER FILE was found (for name-collision
+// precedence when the same order name appears in multiple layers) — it is not
+// the set of layers the order's FORMULA may live in, and it is not a claim of
+// priority over the configured layers. Order dispatch used to conflate the
+// two, searching only a.FormulaLayer, so an order authored in one layer (e.g.
+// the city's own orders/) could never dispatch a formula shipped by a
+// different layer (e.g. an imported pack) even though gc formula list/show
+// resolved it fine (#4378).
+//
+// The configured layers are therefore searched in their own order and
+// a.FormulaLayer only joins as the LOWEST-priority entry, and only when the
+// configured layers do not already contain it (an ad-hoc layer). Putting it
+// last (highest priority) lets a pack's own copy of a formula beat a
+// same-named override in a higher configured layer (town-deltas): the order
+// ships in the builtin pack, the city overrides only the formula it
+// references, and the molecule would silently compile from the stale builtin
+// copy (ga-65rml0). Do not move the order's layer back to the end.
 func orderFormulaSearchPaths(cfg *config.City, a orders.Order) []string {
 	var searchPaths []string
 	if cfg != nil {
 		// Clone: SearchPaths hands back the stored slice, and
 		// ComputeFormulaLayers grows those slices with append, so
-		// appending in place could write through spare capacity into
+		// inserting in place could write through spare capacity into
 		// cfg.FormulaLayers.
 		searchPaths = slices.Clone(cfg.FormulaLayers.SearchPaths(a.Rig))
 	}
-	if a.FormulaLayer != "" {
-		searchPaths = append(searchPaths, a.FormulaLayer)
+	if a.FormulaLayer != "" && !slices.Contains(searchPaths, a.FormulaLayer) {
+		searchPaths = slices.Insert(searchPaths, 0, a.FormulaLayer)
 	}
 	return searchPaths
 }
