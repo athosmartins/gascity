@@ -141,10 +141,9 @@ func sessionProtectedFromConfigDrift(
 	if sessionIsAlwaysOnNamed(info) {
 		return true
 	}
-	// vazio → not attached, the checks below decide; falhou/ilegível → not
-	// accepted on that ground (a positive answer counts even with an error), so
-	// nothing is written and the reconciler's own attachment probe decides
-	// whether this tick may touch the session.
+	// vazio → not attached; falhou/ilegível → not accepted on that ground (a
+	// positive answer counts even with an error). The checks below still apply,
+	// and if none does the reconciler's own probe decides what happens.
 	if attached, _ := sessionAttachedForConfigDrift(info.ID, sp, cityPath, store, cfg, name); attached {
 		return true
 	}
@@ -157,7 +156,8 @@ func sessionProtectedFromConfigDrift(
 		return false
 	}
 	// vazio → idle, not accepted; falhou/ilegível → not accepted on that
-	// ground, so the reconciler's bounded deferral handles the session.
+	// ground. A provider that cannot report activity at all is different: it
+	// counts as active, because the session cannot be proven idle.
 	_, active, err := namedSessionActiveUseReasonInfo(info, sp, name, clk)
 	return err == nil && active
 }
