@@ -3406,6 +3406,22 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 							}
 							continue
 						}
+						// ga-fsm94q1: an interactive crew (resume-wake agent launched
+						// with Remote Control) is never drained or restarted for a
+						// drift. A human reaches it through the Claude app, which no
+						// probe here can see. The drift is not accepted: it stays
+						// pending until the next natural restart, and any in-flight
+						// config-drift drain is canceled.
+						if sessionInteractiveCrewForConfigDrift(infoByID[id], cfg, cfgAgent, agentCfg, stateBeforeHeal) {
+							drainCancelled := cancelSessionConfigDriftDrainInfo(infoByID[id], sp, dt)
+							if trace != nil {
+								trace.RecordDecision(TraceSiteReconcilerConfigDrift, TraceReasonConfigDrift, TraceOutcomeDeferredActive, tp.TemplateName, name, configDriftTracePayload(storedHash, currentHash, driftedFields, traceRecordPayload{
+									"active_reason":  "interactive_crew",
+									"drain_canceled": drainCancelled,
+								}))
+							}
+							continue
+						}
 						if recentlyDeferredSessionAttachedConfigDrift(infoByID[id], clk, driftKey) {
 							if trace != nil {
 								trace.RecordDecision(TraceSiteReconcilerConfigDrift, TraceReasonConfigDrift, TraceOutcomeDeferredAttached, tp.TemplateName, name, configDriftTracePayload(storedHash, currentHash, driftedFields, traceRecordPayload{
