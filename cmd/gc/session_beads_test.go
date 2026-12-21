@@ -7289,6 +7289,92 @@ func TestCleanupDeadRuntimeSessionCorpsesStopsVisibleDeadSessions(t *testing.T) 
 	}
 }
 
+// ga-4gg4a72: crews pinned with `gc session pin` (pin_awake=true) died in the
+// 18/12 03:56 mass kill and this sweep closed their beads as "dead-runtime",
+// so nothing ever woke them again (5h without crews until the operator
+// noticed). A pinned bead is the operator's durable "keep this session": the
+// dead pane must be cleared (the name has to be free for the restart) but the
+// bead must stay open so the reconciler wakes it. Unpinned beads keep the
+// #2437 behaviour (closed, so the alias slot is released).
+func TestCleanupDeadRuntimeSessionCorpsesKeepsPinnedManualBeadOpen(t *testing.T) {
+	tests := []struct {
+		name       string
+		meta       map[string]string
+		wantClosed bool
+	}{
+		{
+			name: "pinned manual crew stays open",
+			meta: map[string]string{
+				"session_name":   "thies-wa-gawispb3bwkf",
+				"template":       "thies-wa",
+				"session_origin": "manual",
+				"pin_awake":      "true",
+				"state":          "active",
+				"session_key":    "b52e67cb-4617-4032-8af5-f69bfab8bc9e",
+			},
+			wantClosed: false,
+		},
+		{
+			name: "unpinned manual session is still closed (#2437)",
+			meta: map[string]string{
+				"session_name":   "thies-wa-gawispb3bwkf",
+				"template":       "thies-wa",
+				"session_origin": "manual",
+				"state":          "active",
+			},
+			wantClosed: true,
+		},
+		{
+			name: "pin_awake that is not exactly true is not a pin",
+			meta: map[string]string{
+				"session_name":   "thies-wa-gawispb3bwkf",
+				"template":       "thies-wa",
+				"session_origin": "manual",
+				"pin_awake":      "yes",
+				"state":          "active",
+			},
+			wantClosed: true,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			store := beads.NewMemStore()
+			created, err := store.Create(beads.Bead{
+				Title:    "thies-wa",
+				Type:     "session",
+				Labels:   []string{"gc:session"},
+				Metadata: tt.meta,
+			})
+			if err != nil {
+				t.Fatalf("Create: %v", err)
+			}
+			sp := newDeadRuntimeArtifactProvider()
+			name := tt.meta["session_name"]
+			sp.visible[name] = true
+			sp.dead[name] = true
+			snapshot := newSessionBeadSnapshot([]beads.Bead{created})
+
+			var stderr bytes.Buffer
+			cleanupDeadRuntimeSessionCorpses("", store, nil, nil, snapshot, nil, sp, nil, &stderr)
+
+			// The dead pane is cleared in every case: the restart needs the name free.
+			if len(sp.stopped) != 1 || sp.stopped[0] != name {
+				t.Fatalf("stopped = %v, want [%s]; stderr=%q", sp.stopped, name, stderr.String())
+			}
+			got, err := store.Get(created.ID)
+			if err != nil {
+				t.Fatalf("Get: %v", err)
+			}
+			if closed := got.Status == "closed"; closed != tt.wantClosed {
+				t.Fatalf("bead status = %q (closed=%v), want closed=%v; stderr=%q", got.Status, closed, tt.wantClosed, stderr.String())
+			}
+			if !tt.wantClosed && got.Metadata["session_key"] != tt.meta["session_key"] {
+				t.Fatalf("session_key = %q, want it untouched (%q)", got.Metadata["session_key"], tt.meta["session_key"])
+			}
+		})
+	}
+}
+
 func TestCleanupDeadRuntimeSessionCorpsesSkipsLivenessUncertainty(t *testing.T) {
 	sp := newDeadRuntimeArtifactProvider()
 	sp.visible["worker"] = true
