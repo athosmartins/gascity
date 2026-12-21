@@ -2840,6 +2840,22 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 						}
 					}
 					if configDriftAck {
+						// ga-84rm: a pinned session's config-drift drain is canceled
+						// even after the agent acked it. Read before the attach probe:
+						// the pin holds when the provider cannot be observed.
+						if sessionPinnedAwakeInfo(infoByID[id]) {
+							drainCancelled := cancelSessionConfigDriftDrainInfo(infoByID[id], sp, dt)
+							if !drainCancelled {
+								_ = clearReconcilerDrainAckMetadata(sp, name)
+							}
+							if trace != nil {
+								trace.RecordDecision(TraceSiteReconcilerDrainAck, TraceReasonConfigDrift, TraceOutcomeCancelReconcilerAck, tp.TemplateName, name, traceRecordPayload{
+									"active_reason":  "pinned",
+									"drain_canceled": drainCancelled,
+								})
+							}
+							continue
+						}
 						driftKey := sessionConfigDriftKey(infoByID[id], cfg, tp)
 						attached, attachErr := sessionAttachedForConfigDrift(id, sp, cityPath, store, cfg, name)
 						if attachErr != nil {
@@ -3572,6 +3588,22 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 							driftRestartedInPlace = true
 						}
 						if !restartedInPlace {
+							// ga-84rm: a pinned (gc session pin) non-named session is
+							// neither drained nor relaunched for drift; the drift stays
+							// pending. Pinned named sessions are covered above by
+							// shouldDeferNamedSessionConfigDrift. Kept out of
+							// sessionAttachedForConfigDrift, which also gates the
+							// progress-stall recycle: a pin must not exempt that.
+							if sessionPinnedAwakeInfo(infoByID[id]) {
+								drainCancelled := cancelSessionConfigDriftDrainInfo(infoByID[id], sp, dt)
+								if trace != nil {
+									trace.RecordDecision(TraceSiteReconcilerConfigDrift, TraceReasonConfigDrift, TraceOutcomeDeferredPinned, tp.TemplateName, name, configDriftTracePayload(storedHash, currentHash, driftedFields, traceRecordPayload{
+										"active_reason":  "pinned",
+										"drain_canceled": drainCancelled,
+									}))
+								}
+								continue
+							}
 							// Defer ordinary-session config-drift drain while a
 							// user is attached. Named-session config drift is
 							// deferred when actively in use (see above).
@@ -6079,6 +6111,15 @@ func namedSessionActivelyInUseInfo(info sessionpkg.Info, sp runtime.Provider, na
 // that call it.
 func pinnedConfiguredNamedSessionKillProtected(info sessionpkg.Info) bool {
 	return isNamedSessionInfo(info) && strings.TrimSpace(info.PinAwake) == "true"
+}
+
+// sessionPinnedAwakeInfo reports the durable pin override (gc session pin →
+// pin_awake=true), named or not.
+func sessionPinnedAwakeInfo(info sessionpkg.Info) bool {
+	// vazio → not pinned, drift is handled as for any session; falhou/ilegível →
+	// any value other than "true" reads as not pinned (the field comes with the
+	// already-loaded session snapshot, there is no read of its own).
+	return strings.TrimSpace(info.PinAwake) == "true"
 }
 
 // shouldDeferNamedSessionConfigDrift threads typed session.Info end to end
