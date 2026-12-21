@@ -1473,6 +1473,10 @@ func recoverManagedDoltCPUSaturationPct() float64 {
 // recoverManagedDoltProcessCPUPercent is stubbable for tests.
 var recoverManagedDoltProcessCPUPercent = doltProcessCPUPercentFromPS
 
+// recoverManagedDoltNoticeWriter receives the saturation check's notices.
+// Stubbable for tests.
+var recoverManagedDoltNoticeWriter io.Writer = os.Stderr
+
 // recoverManagedDoltAppearsSaturatedNotDown reports whether the failure
 // that triggered this recovery attempt more likely reflects a
 // CPU-saturated-but-alive managed Dolt than a genuinely down/hung one --
@@ -1490,7 +1494,8 @@ var recoverManagedDoltProcessCPUPercent = doltProcessCPUPercentFromPS
 // spend the cooldown window that a genuine future outage will need.
 //
 // Fails toward allowing recovery (returns false = "not detectably
-// saturated") whenever the PID or its CPU% cannot be resolved -- the same
+// saturated") whenever the PID or its CPU% cannot be resolved; a CPU% that
+// cannot be read for a resolved PID is also written to stderr. The same
 // "fails open" bias as recoverManagedBDCommandAllowed: this check exists to
 // suppress amplification under a *confirmed* saturation reading, not to
 // become a new, silent way for genuine recovery to stop happening.
@@ -1503,11 +1508,19 @@ func recoverManagedDoltAppearsSaturatedNotDown(cityPath string) bool {
 	if pid <= 0 {
 		return false
 	}
+	// empty or unparsable ps output, or ps failing → not a "not saturated"
+	// reading: say so, then let recovery proceed (see the doc comment).
 	pct, err := recoverManagedDoltProcessCPUPercent(pid, processArgsPSTimeout)
 	if err != nil {
+		fmt.Fprintf(recoverManagedDoltNoticeWriter, "gc: cannot read the CPU of managed dolt pid %d, not vetoing recovery: %v\n", pid, err) //nolint:errcheck // best-effort notice
 		return false
 	}
-	return pct >= recoverManagedDoltCPUSaturationPct()
+	threshold := recoverManagedDoltCPUSaturationPct()
+	if pct < threshold {
+		return false
+	}
+	fmt.Fprintf(recoverManagedDoltNoticeWriter, "gc: managed dolt pid %d is busy (%.1f%% CPU >= %.1f%%), not recovering it\n", pid, pct, threshold) //nolint:errcheck // best-effort notice
+	return true
 }
 
 func setProjectedDoltEnvEmpty(env map[string]string) {
