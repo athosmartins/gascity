@@ -3258,6 +3258,20 @@ func cleanupDeadRuntimeSessionCorpses(
 			fmt.Fprintf(stderr, "session reconciler: cleaning dead runtime session %s: %v\n", name, err) //nolint:errcheck
 			continue
 		}
+		// ga-4gg4a72: a pinned manual session (gc session pin) is the operator's
+		// durable "keep this session". The dead pane is cleared above so the name
+		// is free for the restart, but the bead stays open: the pin wake cause
+		// restarts it on the same conversation (healStatePatchWithRollbackInfo).
+		// A closed bead is never revived. The #2437 alias concern does not apply:
+		// the successor is this same bead.
+		//
+		// vazio → no pin_awake, close as usual; falhou/ilegível → any value other
+		// than "true" is not a pin, close as usual.
+		if keepSessionOpenOnRuntimeDeath(info) {
+			fmt.Fprintf(stderr, "session reconciler: cleaned dead runtime session %s (pinned: bead %s kept open for restart)\n", name, info.ID) //nolint:errcheck
+			cleaned++
+			continue
+		}
 		fmt.Fprintf(stderr, "session reconciler: cleaned dead runtime session %s\n", name) //nolint:errcheck
 		// Close the bead so its `alias` metadata (and session_name) is
 		// released. Otherwise the slot stays claimed by a dead session
@@ -3290,6 +3304,13 @@ func cleanupDeadRuntimeSessionCorpses(
 		cleaned++
 	}
 	return cleaned
+}
+
+// keepSessionOpenOnRuntimeDeath reports whether a session whose runtime was
+// confirmed dead must stay open for the reconciler to restart, instead of being
+// closed as "dead-runtime". True only for manual sessions the operator pinned.
+func keepSessionOpenOnRuntimeDeath(info session.Info) bool {
+	return isManualSessionInfo(info) && sessionPinnedAwakeInfo(info)
 }
 
 // reapRuntimesBoundToClosedBeads stops live runtime sessions whose
