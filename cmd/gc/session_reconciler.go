@@ -3547,6 +3547,20 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 								fmt.Fprintf(stdout, "Skipping config-drift drain for '%s': gate-reviewer mid-review (pending verdict)\n", name) //nolint:errcheck
 								continue
 							}
+							// A fresh-wake worker (or gate-reviewer) that just
+							// started has no assigned work and no verdict yet, so
+							// neither probe above sees it. Draining or relaunching
+							// it now loses the whole dispatch.
+							freshWake := cfgAgent.EffectiveWakeMode() == "fresh" || sessionIsGateReviewerTemplate(infoByID[id], cfg)
+							if freshWake && withinAsyncStartDriftWindow(infoByID[id], stateBeforeHeal, pendingCreateStartedAtBeforeHeal, clk.Now()) {
+								if trace != nil {
+									trace.RecordDecision(TraceSiteReconcilerConfigDrift, TraceReasonConfigDrift, TraceOutcomeDeferredActive, tp.TemplateName, name, configDriftTracePayload(storedHash, currentHash, driftedFields, traceRecordPayload{
+										"active_reason": "ephemeral_async_start",
+									}))
+								}
+								fmt.Fprintf(stdout, "Skipping config-drift drain for '%s': fresh-wake session in async start\n", name) //nolint:errcheck
+								continue
+							}
 							if launchOnlyDrift {
 								relaunched, launchBatch := relaunchAgentForLaunchDrift(ctx, sp, sessFront, infoByID[id], name,
 									tp, cityPath, cfg, store, storedHash, currentHash, storedProvision, storedLaunch,
