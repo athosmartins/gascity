@@ -3561,6 +3561,20 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 								fmt.Fprintf(stdout, "Skipping config-drift drain for '%s': fresh-wake session in async start\n", name) //nolint:errcheck
 								continue
 							}
+							// The staged scripts tree is inert for a fresh-wake
+							// session (city scripts are read fresh at use), so a
+							// restart only to re-copy it burns the dispatch.
+							// vazio → not scripts-only; falhou/ilegível → same,
+							// normal drain.
+							if freshWake && runtime.ConfigDriftIsCopyEntryContentOnly(infoByID[id].CoreHashBreakdown, agentCfg, runtime.ScriptsCopyRelDst) {
+								if trace != nil {
+									trace.RecordDecision(TraceSiteReconcilerConfigDrift, TraceReasonConfigDrift, TraceOutcomeDeferredActive, tp.TemplateName, name, configDriftTracePayload(storedHash, currentHash, driftedFields, traceRecordPayload{
+										"active_reason": "ephemeral_scripts_content_only",
+									}))
+								}
+								fmt.Fprintf(stdout, "Skipping config-drift drain for '%s': scripts-only content drift (fresh-wake session)\n", name) //nolint:errcheck
+								continue
+							}
 							if launchOnlyDrift {
 								relaunched, launchBatch := relaunchAgentForLaunchDrift(ctx, sp, sessFront, infoByID[id], name,
 									tp, cityPath, cfg, store, storedHash, currentHash, storedProvision, storedLaunch,
