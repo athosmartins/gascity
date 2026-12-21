@@ -24,6 +24,7 @@ import (
 	mailexec "github.com/gastownhall/gascity/internal/mail/exec"
 	"github.com/gastownhall/gascity/internal/runtime"
 	sessionauto "github.com/gastownhall/gascity/internal/runtime/auto"
+	sessionexec "github.com/gastownhall/gascity/internal/runtime/exec"
 	sessionhybrid "github.com/gastownhall/gascity/internal/runtime/hybrid"
 	sessionk8s "github.com/gastownhall/gascity/internal/runtime/k8s"
 	sessiontmux "github.com/gastownhall/gascity/internal/runtime/tmux"
@@ -1284,16 +1285,24 @@ func openCityEventsProviderWithConfig(providerConfig func() config.EventsConfig,
 }
 
 // newHybridProvider constructs a composite provider that routes sessions to
-// tmux (local) or k8s (remote) based on session name. The GC_HYBRID_REMOTE_MATCH
-// env var controls which sessions go to k8s. If unset, all sessions route to
-// local tmux.
+// tmux (local) or a remote backend based on session name. The remote backend is
+// k8s, or the session script named by remote_exec / GC_HYBRID_REMOTE_EXEC (the
+// env var wins, an "exec:" prefix is accepted) when one is set. The
+// GC_HYBRID_REMOTE_MATCH env var controls which sessions go remote. If unset,
+// all sessions route to local tmux.
 func newHybridProvider(sc config.SessionConfig, cityName, cityPath string) (runtime.Provider, error) {
-	// Cut-over: hybrid routes to the seam-backed tmux/k8s providers, so
+	// Cut-over: hybrid routes to the seam-backed tmux/k8s/exec providers, so
 	// hybrid-routed sessions flow through the seams like every other path.
 	local := sessiontmux.NewSeamBackedWithConfig(tmuxConfigFromSession(sc, cityName, cityPath))
-	remote, err := sessionk8s.NewSeamBacked()
-	if err != nil {
-		return nil, fmt.Errorf("hybrid: k8s backend: %w", err)
+	var remote runtime.Provider
+	if script := hybridRemoteExecScript(sc); script != "" {
+		remote = sessionexec.NewSeamBacked(script)
+	} else {
+		k8s, err := sessionk8s.NewSeamBacked()
+		if err != nil {
+			return nil, fmt.Errorf("hybrid: k8s backend: %w", err)
+		}
+		remote = k8s
 	}
 	pattern := sc.RemoteMatch
 	if v := os.Getenv("GC_HYBRID_REMOTE_MATCH"); v != "" {
@@ -1302,4 +1311,16 @@ func newHybridProvider(sc config.SessionConfig, cityName, cityPath string) (runt
 	return sessionhybrid.New(local, remote, func(name string) bool {
 		return pattern != "" && strings.Contains(name, pattern)
 	}), nil
+}
+
+// hybridRemoteExecScript returns the session script that backs the hybrid
+// provider's remote side, or "" when the remote side is k8s.
+func hybridRemoteExecScript(sc config.SessionConfig) string {
+	script := sc.RemoteExec
+	// empty → the config's remote_exec applies; both empty → the remote side stays k8s. A script that is
+	// missing or not executable is not checked here: it shows when used (Start fails; IsRunning reads false).
+	if v := os.Getenv("GC_HYBRID_REMOTE_EXEC"); v != "" {
+		script = v
+	}
+	return strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(script), "exec:"))
 }

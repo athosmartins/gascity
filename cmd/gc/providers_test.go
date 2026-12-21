@@ -1559,3 +1559,93 @@ func TestNewSessionProviderFromContextPreservesRawErrorForExistingCallers(t *tes
 		t.Fatalf("supervisor boundary error = %q, want %q", got, want)
 	}
 }
+
+// writeRemoteExecScript writes a session script that records "<op> <name>" per call and answers
+// is-running with "true", so a test can tell which backend a hybrid session was routed to.
+func writeRemoteExecScript(t *testing.T) (script, calls string) {
+	t.Helper()
+	dir := t.TempDir()
+	calls = filepath.Join(dir, "calls")
+	script = filepath.Join(dir, "remote-session")
+	body := "#!/bin/sh\necho \"$1 $2\" >> " + calls + "\ncase \"$1\" in is-running) echo true;; esac\nexit 0\n"
+	if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return script, calls
+}
+
+// readRemoteExecCalls returns the calls the script recorded. A script that was never called leaves no
+// file: that reads as "no calls" (the test asserts on it), any other read error fails the test.
+func readRemoteExecCalls(t *testing.T, calls string) string {
+	t.Helper()
+	b, err := os.ReadFile(calls)
+	if err != nil && !os.IsNotExist(err) {
+		t.Fatal(err)
+	}
+	return string(b)
+}
+
+func TestNewHybridProvider_RemoteExecRoutesRemoteSessionsToTheScript(t *testing.T) {
+	t.Setenv("GC_HYBRID_REMOTE_MATCH", "")
+	t.Setenv("GC_HYBRID_REMOTE_EXEC", "")
+	script, calls := writeRemoteExecScript(t)
+	sc := config.SessionConfig{Socket: "gc-test-hybrid-remote-exec", RemoteMatch: "-remote-", RemoteExec: script}
+
+	p, err := newHybridProvider(sc, "city", t.TempDir())
+	if err != nil {
+		t.Fatalf("newHybridProvider with remote_exec: %v (a script remote must not need a kube config)", err)
+	}
+	if !p.IsRunning("dog-remote-1") {
+		t.Fatal("IsRunning(dog-remote-1) = false, want the script's answer (true)")
+	}
+	if got := readRemoteExecCalls(t, calls); !strings.Contains(got, "is-running dog-remote-1\n") {
+		t.Fatalf("script calls = %q, want an is-running for the remote-matching session", got)
+	}
+	if p.IsRunning("dog-local-1") {
+		t.Fatal("IsRunning(dog-local-1) = true: a name that does not match remote_match must stay on local tmux")
+	}
+	if got := readRemoteExecCalls(t, calls); strings.Contains(got, "dog-local-1") {
+		t.Fatalf("script calls = %q: the local session leaked to the remote script", got)
+	}
+}
+
+func TestNewHybridProvider_RemoteExecEnvOverridesConfigAndAcceptsExecPrefix(t *testing.T) {
+	t.Setenv("GC_HYBRID_REMOTE_MATCH", "")
+	cfgScript, cfgCalls := writeRemoteExecScript(t)
+	envScript, envCalls := writeRemoteExecScript(t)
+	t.Setenv("GC_HYBRID_REMOTE_EXEC", "exec:"+envScript)
+	sc := config.SessionConfig{Socket: "gc-test-hybrid-remote-exec", RemoteMatch: "-remote-", RemoteExec: cfgScript}
+
+	p, err := newHybridProvider(sc, "city", t.TempDir())
+	if err != nil {
+		t.Fatalf("newHybridProvider: %v", err)
+	}
+	p.IsRunning("dog-remote-1")
+	if got := readRemoteExecCalls(t, envCalls); !strings.Contains(got, "is-running dog-remote-1\n") {
+		t.Fatalf("env script calls = %q, want the GC_HYBRID_REMOTE_EXEC script (with its exec: prefix) to win", got)
+	}
+	if got := readRemoteExecCalls(t, cfgCalls); got != "" {
+		t.Fatalf("config script calls = %q, want none: the env var overrides remote_exec", got)
+	}
+}
+
+func TestHybridRemoteExecScript(t *testing.T) {
+	t.Setenv("GC_HYBRID_REMOTE_EXEC", "")
+	for _, tc := range []struct {
+		name, cfg, env, want string
+	}{
+		{"unset keeps k8s", "", "", ""},
+		{"blank is unset", "   ", "", ""},
+		{"config path", "/s/ssh", "", "/s/ssh"},
+		{"config exec prefix", " exec:/s/ssh ", "", "/s/ssh"},
+		{"env wins over config", "/s/cfg", "/s/env", "/s/env"},
+		{"env exec prefix", "", "exec:/s/env", "/s/env"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("GC_HYBRID_REMOTE_EXEC", tc.env)
+			if got := hybridRemoteExecScript(config.SessionConfig{RemoteExec: tc.cfg}); got != tc.want {
+				t.Fatalf("hybridRemoteExecScript(remote_exec=%q, env=%q) = %q, want %q", tc.cfg, tc.env, got, tc.want)
+			}
+		})
+	}
+}

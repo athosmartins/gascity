@@ -211,6 +211,8 @@ The `start` and `provision` operations receive a JSON object on stdin:
   "lifecycle": "one_shot",
   "process_names": ["claude", "node"],
   "nudge": "initial prompt text",
+  "prompt_suffix": "'the role prompt, shell-quoted'",
+  "prompt_flag": "--prompt",
   "pre_start": ["mkdir -p /workspace", "git clone repo /workspace"]
 }
 ```
@@ -225,6 +227,8 @@ Every field is optional and omitted when empty. The complete set:
 | `env` | The session's environment (see [Session environment](#session-environment)) |
 | `process_names` | The process names the agent runs as |
 | `nudge` | Text to type into the agent once it is ready |
+| `prompt_suffix` | The startup prompt, already shell-quoted, to append to `command` (see below) |
+| `prompt_flag` | The CLI flag `prompt_suffix` goes after; empty when the prompt is a bare positional argument |
 | `ready_prompt_prefix` | The prompt prefix that shows the agent is ready |
 | `ready_delay_ms` | A fixed delay to wait instead, when there is no prompt to watch for |
 | `pre_start` | Commands to run on the target before the session is created |
@@ -235,15 +239,17 @@ Every field is optional and omitted when empty. The complete set:
 | `overlay_dir` | The agent's overlay directory on the orchestrator host, copied into the work dir last |
 | `copy_files` | `{"src", "rel_dst"}` entries: a file or directory on the orchestrator host to stage at `rel_dst` under the work dir (the work dir itself when `rel_dst` is absent) |
 
-On a fresh start the agent's startup prompt is not in the start config: gc
-renders it as a command-line argument (`prompt_mode = "arg"`, the default) or
-flag (`"flag"`), and the exec provider passes neither to the script, so the
-agent starts without it. gc puts the prompt at the front of `nudge` instead in
-three cases: with `prompt_mode = "none"`, on a start that resumes an existing
-conversation (any prompt mode), and for a prompt too large for a command line
-on a runtime whose `[runtimes.<name>]` entry sets
-`prompt_delivery = "nudge-fallback"`. A script should handle any non-empty
-`nudge`.
+On a fresh start the agent's startup prompt reaches the script as
+`prompt_suffix` (already shell-quoted) and, with `prompt_mode = "flag"`,
+`prompt_flag`. `command` is sent without them: the tmux provider appends
+` <prompt_flag> <prompt_suffix>` (or ` <prompt_suffix>` when there is no flag)
+to the command it runs, and a script that starts the agent itself must do the
+same, otherwise the agent starts without its role prompt. gc puts the prompt at
+the front of `nudge` instead (and leaves `prompt_suffix` empty) in three cases:
+with `prompt_mode = "none"`, on a start that resumes an existing conversation
+(any prompt mode), and for a prompt too large for a command line on a runtime
+whose `[runtimes.<name>]` entry sets `prompt_delivery = "nudge-fallback"`. A
+script should handle any non-empty `nudge`.
 
 ### Session environment
 
@@ -370,6 +376,25 @@ filesystem, not the orchestrator.
 - **Best-effort interrupt/nudge**: Return 0 even if the session doesn't exist.
 - **Empty = unsupported**: `get-last-activity` returning empty stdout means
   the backend doesn't support activity tracking (zero time in Go).
+
+## As the remote side of the hybrid provider
+
+With `[session] provider = "hybrid"`, sessions whose names contain
+`remote_match` go to a remote backend and all others stay on local tmux. The
+remote backend is K8s by default; set `remote_exec` to a session script (or the
+`GC_HYBRID_REMOTE_EXEC` env var, which wins) and the remote sessions go through
+that script instead, using the protocol above:
+
+```toml
+[session]
+provider     = "hybrid"
+remote_match = "-remote-"
+remote_exec  = "/path/to/gc-session-ssh"   # an "exec:" prefix is accepted
+```
+
+K8s is not constructed when `remote_exec` is set, so a city without a kube
+config can run a hybrid city whose remote side is a script, for example one
+that opens the sessions on another host over ssh.
 
 ## Writing Your Own Script
 

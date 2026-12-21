@@ -100,8 +100,10 @@ func promptDeliverySupportFor(runtimeName string, packRuntimes map[string]config
 	// (k8s/provider.go:310,409).
 	case "k8s":
 		return promptDeliverySupportNudgeFallback
-	// hybrid routes per session name to tmux or k8s and delegates Nudge to
-	// whichever it routed to (hybrid/hybrid.go:97); both legs are nudge-capable.
+	// hybrid routes per session name to tmux or to its remote leg (k8s, or the
+	// exec script named by remote_exec) and delegates Nudge to whichever it
+	// routed to (hybrid/hybrid.go:97); every leg is nudge-capable (an exec
+	// script handles any non-empty nudge, see exec-session-provider.md).
 	case "hybrid":
 		return promptDeliverySupportNudgeFallback
 	case "t3bridge":
