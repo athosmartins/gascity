@@ -473,6 +473,90 @@ func TestResolveDoltConnectionTargetRejectsManagedRuntimeStateWithUnreachablePor
 	}
 }
 
+// A saturated host can leave the port probe without an answer (timeouts, not a
+// refusal) while Dolt is alive and the state file is intact. The state must stay
+// valid and carry its port; discarding it sent bd to port 0 (ga-e5jbpl).
+func TestResolveDoltConnectionTargetKeepsManagedRuntimeStateWhenPortProbeIsInconclusive(t *testing.T) {
+	fs := fsys.OSFS{}
+	city := t.TempDir()
+	writeCanonicalConfig(t, fs, city, ConfigState{
+		IssuePrefix:    "gc",
+		EndpointOrigin: EndpointOriginManagedCity,
+		EndpointStatus: EndpointStatusVerified,
+	})
+	writeCanonicalMetadata(t, fs, city, "hq")
+	writeRuntimeState(t, fs, city, fmt.Sprintf(`{"running":true,"pid":%d,"port":52756,"data_dir":%q}`, os.Getpid(), filepath.Join(city, ".beads", "dolt")))
+	calls, _ := stubPortProbe(t, func(int) (net.Conn, error) { return nil, dialTimedOut() })
+
+	target, err := ResolveDoltConnectionTarget(fs, city, city)
+	if err != nil {
+		t.Fatalf("ResolveDoltConnectionTarget() error = %v, want the state kept while the probe is inconclusive", err)
+	}
+	if target.Host != "127.0.0.1" || target.Port != "52756" || target.External {
+		t.Fatalf("target = %+v, want managed 127.0.0.1:52756", target)
+	}
+	if len(*calls) != len(portProbeTimeouts) {
+		t.Fatalf("probe dials = %d, want %d (every attempt spent before giving up)", len(*calls), len(portProbeTimeouts))
+	}
+}
+
+func TestResolveDoltConnectionTargetKeepsInheritedRigRuntimeStateWhenPortProbeIsInconclusive(t *testing.T) {
+	fs := fsys.OSFS{}
+	city := t.TempDir()
+	rig := filepath.Join(t.TempDir(), "frontend")
+	writeCanonicalConfig(t, fs, rig, ConfigState{IssuePrefix: "fe"})
+	writeCanonicalMetadata(t, fs, rig, "fe")
+	writeRuntimeState(t, fs, city, fmt.Sprintf(`{"running":true,"pid":%d,"port":52756,"data_dir":%q}`, os.Getpid(), filepath.Join(city, ".beads", "dolt")))
+	stubPortProbe(t, func(int) (net.Conn, error) { return nil, dialTimedOut() })
+
+	target, err := ResolveDoltConnectionTarget(fs, city, rig)
+	if err != nil {
+		t.Fatalf("ResolveDoltConnectionTarget() error = %v, want the state kept while the probe is inconclusive", err)
+	}
+	if target.EndpointOrigin != EndpointOriginInheritedCity || target.Host != "127.0.0.1" || target.Port != "52756" {
+		t.Fatalf("target = %+v, want inherited-city 127.0.0.1:52756", target)
+	}
+}
+
+// Without a local PID to corroborate it, the probe is the only evidence of life
+// for a non-local host, so an inconclusive probe there must not keep the state.
+func TestResolveDoltConnectionTargetRejectsNonLocalManagedRuntimeStateWhenPortProbeIsInconclusive(t *testing.T) {
+	t.Setenv(ManagedCityHostEnv, "192.0.2.1")
+	fs := fsys.OSFS{}
+	city := t.TempDir()
+	writeCanonicalConfig(t, fs, city, ConfigState{
+		IssuePrefix:    "gc",
+		EndpointOrigin: EndpointOriginManagedCity,
+		EndpointStatus: EndpointStatusVerified,
+	})
+	writeCanonicalMetadata(t, fs, city, "hq")
+	writeRuntimeState(t, fs, city, fmt.Sprintf(`{"running":true,"pid":%d,"port":52756,"data_dir":%q}`, os.Getpid(), filepath.Join(city, ".beads", "dolt")))
+	stubPortProbe(t, func(int) (net.Conn, error) { return nil, dialTimedOut() })
+
+	if _, err := ResolveDoltConnectionTarget(fs, city, city); err == nil || !IsManagedRuntimeUnavailable(err) {
+		t.Fatalf("ResolveDoltConnectionTarget() error = %v, want ErrManagedRuntimeUnavailable: nothing corroborates a non-local state", err)
+	}
+}
+
+// The other half of the same rule: a refusal is an answer, so a stale state
+// whose port nobody listens on is still rejected.
+func TestResolveDoltConnectionTargetRejectsManagedRuntimeStateWhenPortProbeIsRefused(t *testing.T) {
+	fs := fsys.OSFS{}
+	city := t.TempDir()
+	writeCanonicalConfig(t, fs, city, ConfigState{
+		IssuePrefix:    "gc",
+		EndpointOrigin: EndpointOriginManagedCity,
+		EndpointStatus: EndpointStatusVerified,
+	})
+	writeCanonicalMetadata(t, fs, city, "hq")
+	writeRuntimeState(t, fs, city, fmt.Sprintf(`{"running":true,"pid":%d,"port":52756,"data_dir":%q}`, os.Getpid(), filepath.Join(city, ".beads", "dolt")))
+	stubPortProbe(t, func(int) (net.Conn, error) { return nil, dialRefused() })
+
+	if _, err := ResolveDoltConnectionTarget(fs, city, city); err == nil || !IsManagedRuntimeUnavailable(err) {
+		t.Fatalf("ResolveDoltConnectionTarget() error = %v, want ErrManagedRuntimeUnavailable for a refused port", err)
+	}
+}
+
 func TestResolveDoltConnectionTargetRejectsManagedRuntimeStateWithWrongDataDir(t *testing.T) {
 	fs := fsys.OSFS{}
 	city := t.TempDir()
