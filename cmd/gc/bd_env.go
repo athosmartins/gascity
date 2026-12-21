@@ -1391,9 +1391,11 @@ const recoverManagedBDCommandGateFileName = "recover-managed-bd-trigger.stamp"
 // bdCommandRunnerWithManagedRetryErrContext) — it is not left to fail outright,
 // only spared from independently forking its own recovery attempt.
 //
-// Fails open (returns true) on any error resolving or touching the gate
-// file: this gate exists to suppress amplification, not to become a new,
-// silent way for recovery to stop happening altogether.
+// Fails open (returns true) when the gate file cannot be resolved, created,
+// opened or rewritten: this gate exists to suppress amplification, not to
+// become a new, silent way for recovery to stop happening altogether. A lock
+// attempt that fails is not one of those cases: it refuses, like a lock held
+// by another caller.
 //
 // The one exception is a managed-Dolt hold (ga-3risy2, dolt_hold.go): while
 // the operator has parked Dolt on purpose, no recovery is allowed. That check
