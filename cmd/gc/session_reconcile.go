@@ -225,6 +225,32 @@ func sessionStartRequestedInfo(i sessionpkg.Info, clk clock.Clock) bool {
 // reached preWakeCommit use pendingCreateNeverStartedTimeout instead.
 const staleCreatingStateTimeout = time.Minute
 
+// asyncStartDriftExemptionTimeout bounds the config-drift exemption for a
+// fresh-wake session that has just started. It is deliberately separate from
+// staleCreatingStateTimeout, which drives reap and sweep: a start against a
+// loaded Dolt takes longer than a minute, and widening that shared timeout
+// would also change rollback behavior.
+const asyncStartDriftExemptionTimeout = 5 * time.Minute
+
+// withinAsyncStartDriftWindow reports whether a session started recently enough
+// that a config-drift drain would kill a worker that has had no time to claim
+// work. A session still creating when the tick began is measured from
+// pending_create_started_at (else CreatedAt). A committed one is measured from
+// creation_complete_at: the config hash, state=active and the claim are written
+// together, so priming and self-claim happen after it.
+//
+// vazio → not in the window, the drain proceeds; falhou/ilegível → same, the
+// exemption needs proof of a recent start.
+func withinAsyncStartDriftWindow(info sessionpkg.Info, stateBeforeHeal sessionpkg.State, pendingCreateStartedAt string, now time.Time) bool {
+	anchor, ok := parseRFC3339Metadata(info.CreationCompleteAt)
+	if stateBeforeHeal == sessionpkg.StateCreating {
+		if anchor, ok = parseRFC3339Metadata(pendingCreateStartedAt); !ok {
+			anchor, ok = info.CreatedAt, !info.CreatedAt.IsZero()
+		}
+	}
+	return ok && now.Before(anchor.Add(asyncStartDriftExemptionTimeout))
+}
+
 // stalePendingCreateTimeout is the longer grace window applied by
 // reapStaleSessionBeads to a started pending-create bead — one that holds
 // pending_create_claim=true AND has a last_woke_at (it reached preWakeCommit).
