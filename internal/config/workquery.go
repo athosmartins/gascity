@@ -368,7 +368,9 @@ func poolDemandFirstRowFunctionScript(topo QueryTopology) string {
 		`target="$1"; ` +
 		`[ -z "$target" ] && return 1; ` +
 		`r=$(` + routedReadyTierCommand(topo) + `)` + readyReaderFailurePropagation(fed) + `; ` +
-		poolDemandVetoShell("r", "r", 20) +
+		poolDemandVetoShell("r", "r", 0) +
+		poolDemandLiveRunShell("r") +
+		poolDemandServeWindowShell("r", 20) +
 		preferExecutablePoolDemandScript() +
 		`[ -n "$r" ] && [ "$r" != "[]" ] && printf "%s" "$r" && exit 0; ` +
 		`legacy_candidates=$(` + bdReadyPoolDemandMigrationShell("--limit=0", topo) + readyReaderStderrSink(fed) + `)` + readyReaderFailurePropagation(fed) + `; ` +
@@ -413,8 +415,10 @@ func routedReadyTierCommand(topo QueryTopology) string {
 	// routed work behind it to fall through to instead of idle-exiting; the
 	// hook layer (filterUnreadyHookCandidates) strips the blocked head from
 	// the result.
-	// The whole population is read: poolDemandLabelFilterJQ drops parked rows
-	// first and only then keeps the 20-row window.
+	// The whole population is read: parked rows and rows with a live run are
+	// dropped first, the rest re-ranked least recently updated first inside each
+	// priority band,
+	// and only then is the 20-row window cut.
 	return bdReadyPoolDemandShell("--limit=0", topo) + readyReaderStderrSink(topo.FederatedReady)
 }
 
@@ -435,6 +439,7 @@ func poolDemandCountShell(target string, topo QueryTopology) string {
 	script := `target="$1"; ` +
 		`ready_json=$(` + bdReadyPoolDemandShell("--limit 0", topo) + `) || exit $?; ` +
 		poolDemandVetoShell("ready_json", "ready_json", 0) +
+		poolDemandLiveRunShell("ready_json") +
 		`legacy_candidates=$(` + bdReadyPoolDemandMigrationShell("--limit 0", topo) + `) || exit $?; ` +
 		`legacy_json=$(printf "%s" "$legacy_candidates" | ` + poolDemandMigrationFilterJQ(0) + `) || exit $?; ` +
 		poolDemandVetoShell("legacy_json", "legacy_json", 0) +
