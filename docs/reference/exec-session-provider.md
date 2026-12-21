@@ -251,6 +251,12 @@ with `prompt_mode = "none"`, on a start that resumes an existing conversation
 whose `[runtimes.<name>]` entry sets `prompt_delivery = "nudge-fallback"`. A
 script should handle any non-empty `nudge`.
 
+A script used as the hybrid provider's `remote_exec` is the exception to the
+third case: gc sends no nudge after an exec start, so an oversized prompt stays
+in `prompt_suffix`, whatever its size. Linux caps a single argument at 131072
+bytes, so a script that starts the agent on a Linux host cannot go past that; gc
+logs a warning from 128000 quoted bytes.
+
 ### Session environment
 
 `env` is what gc wants set in the session, to apply over the box's own

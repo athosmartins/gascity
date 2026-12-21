@@ -167,7 +167,10 @@ func reportPromptDeliveryBudget(prompt string, a *config.Agent, cfg *config.City
 	sessionTransport := config.ResolveSessionCreateTransport(a.Session, resolved)
 	isACP := sessionTransport == config.SessionTransportACP
 
-	delivery, dErr := promptDelivery(prompt, isACP, resolved, "", effProvider, cfg.Runtimes)
+	// A template's pool sessions are named "<template>-<suffix>"; classify that
+	// shape, not the caller's own GC_SESSION_NAME, which may be another agent's.
+	deliveryRuntime := promptDeliveryRuntime(effProvider, hybridExecMatch(cfg.Session), a.QualifiedName()+"-")
+	delivery, dErr := promptDelivery(prompt, isACP, resolved, "", deliveryRuntime, cfg.Runtimes)
 
 	configuredMode := "arg"
 	switch {

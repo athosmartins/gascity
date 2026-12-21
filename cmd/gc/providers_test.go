@@ -1640,6 +1640,8 @@ func TestHybridRemoteExecScript(t *testing.T) {
 		{"config exec prefix", " exec:/s/ssh ", "", "/s/ssh"},
 		{"env wins over config", "/s/cfg", "/s/env", "/s/env"},
 		{"env exec prefix", "", "exec:/s/env", "/s/env"},
+		{"blank env keeps the config", "/s/cfg", "  ", "/s/cfg"},
+		{"bare exec: env keeps the config", "/s/cfg", "exec:", "/s/cfg"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv("GC_HYBRID_REMOTE_EXEC", tc.env)

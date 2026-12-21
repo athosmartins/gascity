@@ -1029,6 +1029,11 @@ func buildPreparedStartWithWorkDirResolver(
 	workDirResolver taskWorkDirResolver,
 ) (*preparedStart, sessionpkg.Info, error) {
 	tp := candidate.tp
+	// The hybrid provider routes on the name Start is called with, so prompt
+	// delivery must classify that same name.
+	if name := candidate.name(); name != "" {
+		tp.SessionName = name
+	}
 	agentCfg, delivery, err := templateParamsToConfigWithDelivery(tp)
 	if err != nil {
 		return nil, candidate.info, err
