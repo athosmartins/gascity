@@ -3057,8 +3057,9 @@ func discoverSessionBeadsWithRoots(
 		// ga-esorlre.6: the pool wanting zero sessions does not apply to a pinned
 		// one. Without it in desired state nothing ever wakes it.
 		//
-		// vazio → not pinned, the pool filters below apply; falhou/ilegível → see
-		// pinWakesSession: the pool filters apply.
+		// vazio → not pinned, the pool filters below apply; falhou/ilegível → a
+		// template with no agent reads as not pinned; an unreadable suspension
+		// file leaves the configured suspension in charge (pinWakesSession).
 		pinned := pinWakesSession(cfg, bp.cityPath, info)
 		if !sessionAlreadyDesired && !isManualSessionInfoForAgent(info, cfgAgent) && !isNamedSessionInfo(info) &&
 			desiredHasCanonicalNonExpandingPoolSession(desired, template, cfgAgent) && staleNonExpandingPoolSessionBeadInfo(cfgAgent, info) {
