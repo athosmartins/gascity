@@ -11,6 +11,7 @@ import (
 	"github.com/gastownhall/gascity/internal/agent"
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/config"
+	"github.com/gastownhall/gascity/internal/events"
 	"github.com/gastownhall/gascity/internal/runtime"
 )
 
@@ -241,5 +242,123 @@ func TestReconcileSessionBeads_ConfigDriftScriptsUnreadableReportedForFreshWake(
 	}
 	if !strings.Contains(env.stderr.String(), "cannot read .gc/scripts") {
 		t.Errorf("stderr must report the failed read, got %q", env.stderr.String())
+	}
+}
+
+// Upstream and OperatorEnv are hashed into the core fingerprint but absent from
+// the stored breakdown, so a change to either must not hide behind a
+// scripts-only answer.
+func TestReconcileSessionBeads_ConfigDriftStillDrainsWhenUnlistedFieldDriftsWithScripts(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		agent  config.Agent
+		change func(*TemplateParams)
+	}{
+		{"resume-wake upstream", scriptsDriftResumeCrew, func(tp *TemplateParams) { tp.Upstream = "other" }},
+		{"resume-wake operator env", scriptsDriftResumeCrew, func(tp *TemplateParams) { tp.OperatorEnv = map[string]string{"K": "v"} }},
+		{"fresh-wake upstream", scriptsDriftFreshWorker, func(tp *TemplateParams) { tp.Upstream = "other" }},
+		{"fresh-wake operator env", scriptsDriftFreshWorker, func(tp *TemplateParams) { tp.OperatorEnv = map[string]string{"K": "v"} }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env, session, _ := setupScriptsDrift(t, tc.agent, "", "active", nil)
+			tp := env.desiredState["scripts-drift-1"]
+			tc.change(&tp)
+			env.desiredState["scripts-drift-1"] = tp
+
+			env.reconcile([]beads.Bead{session})
+
+			requireConfigDriftDrain(t, env, session.ID)
+		})
+	}
+}
+
+// leftAloneDrifts are the drifts a session is not restarted for. Each must
+// leave the rest of the tick working for that session.
+var leftAloneDrifts = []struct {
+	name       string
+	agent      config.Agent
+	oldCommand string
+	startedAgo time.Duration
+	unreadable bool
+}{
+	{name: "fresh-wake scripts only", agent: scriptsDriftFreshWorker, startedAgo: asyncStartDriftExemptionTimeout + time.Minute},
+	{name: "fresh-wake async start", agent: scriptsDriftFreshWorker, oldCommand: "old-cmd", startedAgo: 2 * time.Minute},
+	{name: "resume-wake scripts accepted", agent: scriptsDriftResumeCrew, startedAgo: time.Hour},
+	{name: "resume-wake scripts unreadable", agent: scriptsDriftResumeCrew, startedAgo: time.Hour, unreadable: true},
+}
+
+// reconcileIdleScriptsSession runs one tick with the idle tracker reporting the
+// session idle.
+func reconcileIdleScriptsSession(t *testing.T, env *reconcilerTestEnv, session beads.Bead) {
+	t.Helper()
+	const name = "scripts-drift-1"
+	if err := env.sp.SetMeta(name, "GC_SESSION_ID", session.ID); err != nil {
+		t.Fatalf("SetMeta(GC_SESSION_ID): %v", err)
+	}
+	it := newFakeIdleTracker()
+	it.idle[name] = true
+	reconcileSessionBeads(
+		context.Background(), []beads.Bead{session}, env.desiredState, configuredSessionNames(env.cfg, "", env.store),
+		env.cfg, env.sp, env.store, nil, nil, nil, env.dt, map[string]int{}, false, nil, "",
+		it, env.clk, env.rec, 0, 0, &env.stdout, &env.stderr,
+	)
+}
+
+func TestReconcileSessionBeads_ConfigDriftLeftAloneStillIdleKills(t *testing.T) {
+	for _, tc := range leftAloneDrifts {
+		t.Run(tc.name, func(t *testing.T) {
+			env, session, _ := setupScriptsDrift(t, tc.agent, tc.oldCommand, "active",
+				map[string]time.Duration{"creation_complete_at": tc.startedAgo})
+			if tc.unreadable {
+				env.desiredState["scripts-drift-1"].Hints.CopyFiles[1].ContentHash = ""
+			}
+			rec := events.NewFake()
+			env.rec = rec
+
+			reconcileIdleScriptsSession(t, env, session)
+
+			for _, e := range rec.Events {
+				if e.Type == events.SessionIdleKilled {
+					return
+				}
+			}
+			t.Fatalf("idle timeout must still apply; stdout=%s stderr=%s", env.stdout.String(), env.stderr.String())
+		})
+	}
+}
+
+func TestReconcileSessionBeads_ConfigDriftLeftAloneStillDrainsUserHold(t *testing.T) {
+	for _, tc := range leftAloneDrifts {
+		t.Run(tc.name, func(t *testing.T) {
+			env, session, _ := setupScriptsDrift(t, tc.agent, tc.oldCommand, "suspended",
+				map[string]time.Duration{"creation_complete_at": tc.startedAgo})
+			if tc.unreadable {
+				env.desiredState["scripts-drift-1"].Hints.CopyFiles[1].ContentHash = ""
+			}
+			env.setSessionMetadata(&session, map[string]string{
+				"held_until":   env.clk.Now().Add(100 * time.Hour).UTC().Format(time.RFC3339),
+				"sleep_intent": "user-hold",
+			})
+
+			reconcileIdleScriptsSession(t, env, session)
+
+			ds := env.dt.get(session.ID)
+			if ds == nil || ds.reason != "user-hold" {
+				t.Fatalf("user hold must still drain, got drain=%+v stdout=%s stderr=%s", ds, env.stdout.String(), env.stderr.String())
+			}
+		})
+	}
+}
+
+func TestReconcileSessionBeads_ConfigDriftScriptsOnlyStillReappliesLiveForFreshWake(t *testing.T) {
+	env, session, current := setupScriptsDrift(t, scriptsDriftFreshWorker, "", "active", nil)
+	env.setSessionMetadata(&session, map[string]string{
+		"started_live_hash": runtime.LiveFingerprint(runtime.Config{SessionLive: []string{"old"}}),
+	})
+
+	env.reconcile([]beads.Bead{session})
+
+	if got, want := env.sessionInfo(session.ID).StartedLiveHash, runtime.LiveFingerprint(current); got != want {
+		t.Errorf("started_live_hash = %q, want re-applied %q; stderr=%s", got, want, env.stderr.String())
 	}
 }

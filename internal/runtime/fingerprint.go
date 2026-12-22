@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"hash"
 	"io"
+	"slices"
 	"sort"
 	"strings"
 )
@@ -543,44 +544,31 @@ func CoreFingerprintDriftFieldsFromJSON(storedJSON string, current Config) []str
 // the two in sync).
 const ScriptsCopyRelDst = ".gc/scripts"
 
-// ConfigDriftIsCopyEntryContentOnly reports whether the only drift between the
-// stored breakdown and current is the content hash of the probed CopyFiles entry
-// at relDst. Any other drifted field, any entry added, removed or changed, and
-// any stored breakdown that is empty, legacy or unreadable answers false. It
-// changes no fingerprint input, so no stored hash is invalidated. A current
-// entry with an empty hash (failed read) still counts as a content change; a
-// caller that writes on a true answer must rule that out.
-func ConfigDriftIsCopyEntryContentOnly(storedJSON string, current Config, relDst string) bool {
-	storedFields, storedCopy, isV1 := parseStoredBreakdown(storedJSON)
-	if !isV1 || len(storedFields) == 0 {
+// ConfigDriftIsCopyEntryContentOnly reports whether the content hash of the
+// probed CopyFiles entry at relDst is the only thing that moved between the
+// session's stored core fingerprint and current. The fingerprint is the proof:
+// current with the stored content hash put back on that entry must hash to
+// storedHash, which checks every field CoreFingerprint covers, including the
+// ones the breakdown does not record. It changes no fingerprint input. Anything
+// it cannot prove (legacy or unreadable breakdown, entry missing or not probed,
+// stored content hash that is not the one in storedHash) answers false. A
+// current entry with an empty hash (failed read) still counts as a content
+// change; a caller that writes on a true answer must rule that out.
+func ConfigDriftIsCopyEntryContentOnly(storedHash, storedBreakdown string, current Config, relDst string) bool {
+	_, storedCopy, isV1 := parseStoredBreakdown(storedBreakdown)
+	if !isV1 {
 		return false
 	}
-	currentBd := CoreFingerprintBreakdown(current)
-	drifted := diffBreakdownFields(storedFields, currentBd.Fields)
-	if len(drifted) != 1 || drifted[0] != "CopyFiles" || len(storedCopy) != len(currentBd.CopyFiles) {
+	isTarget := func(relDstOf string, probed bool) bool { return probed && relDstOf == relDst }
+	i := slices.IndexFunc(current.CopyFiles, func(e CopyEntry) bool { return isTarget(e.RelDst, e.Probed) })
+	j := slices.IndexFunc(storedCopy, func(e BreakdownCopyEntry) bool { return isTarget(e.RelDst, e.Probed) })
+	if i < 0 || j < 0 || storedCopy[j].ContentHash == current.CopyFiles[i].ContentHash {
 		return false
 	}
-	byDst := make(map[string]BreakdownCopyEntry, len(storedCopy))
-	for _, e := range storedCopy {
-		byDst[e.RelDst] = e
-	}
-	changed := false
-	for _, cur := range currentBd.CopyFiles {
-		old, ok := byDst[cur.RelDst]
-		if !ok {
-			return false
-		}
-		// Same means same to the fingerprint: a probed entry folds its
-		// content hash, any other its source path.
-		if old.Probed == cur.Probed && ((cur.Probed && old.ContentHash == cur.ContentHash) || (!cur.Probed && old.Src == cur.Src)) {
-			continue
-		}
-		if cur.RelDst != relDst || !old.Probed || !cur.Probed {
-			return false
-		}
-		changed = true
-	}
-	return changed
+	restored := current
+	restored.CopyFiles = slices.Clone(current.CopyFiles)
+	restored.CopyFiles[i].ContentHash = storedCopy[j].ContentHash
+	return CoreFingerprint(restored) == storedHash
 }
 
 // LogCoreFingerprintDrift writes diagnostic output when config-drift is
