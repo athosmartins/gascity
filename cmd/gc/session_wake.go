@@ -471,26 +471,36 @@ func reconcilerDrainAckMatchesSession(session beads.Bead, sp runtime.Provider, n
 // provider metadata (sp) and the caller-supplied name, shared verbatim with the
 // raw form — so it is byte-identical, pinned by the sessionGeneration oracle row.
 func reconcilerDrainAckMatchesSessionInfo(info sessions.Info, sp runtime.Provider, name string) (string, bool) {
+	reason, ok, _ := readReconcilerDrainAck(info, sp, name)
+	return reason, ok
+}
+
+// readReconcilerDrainAck is reconcilerDrainAckMatchesSessionInfo with a failed
+// provider read kept apart from an ack that is not the controller's.
+//
+// vazio → ("", false, nil): not the controller's ack; falhou/ilegível → the
+// read error. A caller that would destroy on "not the controller's" must not act.
+func readReconcilerDrainAck(info sessions.Info, sp runtime.Provider, name string) (string, bool, error) {
 	if sp == nil || name == "" {
-		return "", false
+		return "", false, nil
 	}
 	source, err := sp.GetMeta(name, reconcilerDrainAckSourceKey)
 	if err != nil || source != reconcilerDrainAckSourceValue {
-		return "", false
+		return "", false, err
 	}
 	reason, err := sp.GetMeta(name, reconcilerDrainAckReasonKey)
 	if err != nil || reason == "" {
-		return "", false
+		return "", false, err
 	}
 	expectedGeneration, err := sp.GetMeta(name, reconcilerDrainAckGenerationKey)
 	if err != nil || expectedGeneration == "" {
-		return "", false
+		return "", false, err
 	}
 	currentGeneration := strings.TrimSpace(info.Generation)
 	if currentGeneration == "" || currentGeneration != expectedGeneration {
-		return "", false
+		return "", false, nil
 	}
-	return reason, true
+	return reason, true, nil
 }
 
 func staleReconcilerDrainAck(session beads.Bead, sp runtime.Provider, name string) bool {

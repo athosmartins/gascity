@@ -431,6 +431,12 @@ func BeginDrainPatch(now time.Time, reason string) MetadataPatch {
 // running asynchronously and waiting for controller finalization.
 const DrainAckStopPendingReason = "drain-ack-stop-pending"
 
+// DrainAckControllerReasonKey holds, on a stop-pending session, the reason of
+// the controller drain that produced the acknowledgement. It is empty when the
+// session acknowledged on its own. The provider metadata that says so does not
+// outlive the runtime, and finalization runs after the runtime is gone.
+const DrainAckControllerReasonKey = "drain_ack_controller_reason"
+
 // DrainAckStopPendingPatch records that a drain-acked session has moved into
 // durable stop-pending state. The provider stop itself is asynchronous; the
 // controller finalizes the bead with the normal drain completion patches after
