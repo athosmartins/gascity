@@ -3083,6 +3083,15 @@ func reapPreBootSessionBeads(
 		if info.ManualSession || !reapableStateForPreBoot(info) {
 			continue
 		}
+		// ga-esorlre.6: a reboot without `gc stop` leaves a pinned crew looking
+		// dead-since-before-boot. Closing it here would drop the conversation the
+		// pin exists to keep.
+		//
+		// vazio → not pinned, reaped as before; falhou/ilegível → see
+		// pinKeepsSession: reaped as before.
+		if pinKeepsSession(legs.cfg, info) {
+			continue
+		}
 		// A clean `gc stop` parks pool beads asleep with sleep_reason=city-stop;
 		// cityStopPoolBeads revives exactly those on the next start. Closing them
 		// here would make every post-reboot start recreate the pool instead of

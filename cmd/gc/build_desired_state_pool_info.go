@@ -214,7 +214,13 @@ func reusablePoolSessionInfo(bp *agentBuildParams, cfgAgent *config.Agent, templ
 	if strings.TrimSpace(info.MetadataState) == string(session.StateDraining) {
 		return false
 	}
-	if info.MetadataState == "asleep" && !reusableAsleepCityStopPoolInfo(bp, cfgAgent, template, info, used) {
+	// A pinned asleep session stays alive whatever the demand, so demand lands on
+	// it instead of on a sibling.
+	//
+	// vazio → not pinned, asleep is skipped as below; falhou/ilegível → see
+	// pinKeepsSession: skipped as below.
+	if info.MetadataState == "asleep" && !pinKeepsSession(reuseTemplateConfig(bp), info) &&
+		!reusableAsleepCityStopPoolInfo(bp, cfgAgent, template, info, used) {
 		// A one_shot pool's own exit is expected completion, not a crash to
 		// avoid resuming: nothing closes its bead (the reconciler does not
 		// actually implement the "closes orphaned asleep beads" behavior this
@@ -319,7 +325,8 @@ func reusablePoolSessionInfos(bp *agentBuildParams, cfgAgent *config.Agent, temp
 	// A live session is taken before an asleep city-stop one: ComputeAwakeSet
 	// only revives the asleep ones for the deficit the live ones leave.
 	parked := func(info session.Info) bool {
-		return info.MetadataState == "asleep" && isCityStopPoolInfoOfMinActiveAgent(cfgAgent, info)
+		return info.MetadataState == "asleep" &&
+			(isCityStopPoolInfoOfMinActiveAgent(cfgAgent, info) || sessionPinnedAwakeInfo(info))
 	}
 	sort.SliceStable(candidates, func(i, j int) bool {
 		return !parked(candidates[i]) && parked(candidates[j])

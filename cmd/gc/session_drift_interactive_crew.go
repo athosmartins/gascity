@@ -39,9 +39,11 @@ func commandLaunchesRemoteControl(command string) bool {
 // sessionInteractiveCrewForConfigDrift reports whether a live session is an
 // interactive crew member that a config drift must NEVER drain or restart: its
 // agent resumes its conversation across restarts (wake_mode is not "fresh"), the
-// session is past its creating window, it is not a gate-reviewer, and it was
-// launched with Remote Control (commandLaunchesRemoteControl on the CURRENT
-// resolved command). ga-fsm94q1.
+// session is past its creating window, it is not a gate-reviewer, and its
+// CURRENT resolved command launches Remote Control
+// (commandLaunchesRemoteControl). That is the desired command, not the one the
+// running process was started with: the two differ when a drift adds or removes
+// the flag itself. ga-fsm94q1.
 //
 // Why a static, probe-independent clause. A human reaches a Remote Control
 // session through the Claude app, which the engine cannot observe: Remote
