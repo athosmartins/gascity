@@ -1323,6 +1323,13 @@ func pendingCreateNeverStartedLeaseExpiredInfo(i sessionpkg.Info, clk clock.Cloc
 	if strings.TrimSpace(i.LastWokeAt) != "" {
 		return false
 	}
+	// A create the start budget keeps deferring is waiting for its turn, not
+	// dead. Every consumer of this lease (rollback, heal, the stuck-creating
+	// reaper, the pool-slot sweep) must agree, or one of them closes it and the
+	// replacement joins the back of the queue (ga-4ytmas).
+	if wakeBudgetHoldsPendingCreate(i, clk) {
+		return false
+	}
 	anchor := i.CreatedAt
 	if started, ok := parseRFC3339Metadata(i.PendingCreateStartedAt); ok {
 		anchor = started
