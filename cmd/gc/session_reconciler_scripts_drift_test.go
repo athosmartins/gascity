@@ -225,3 +225,21 @@ func TestReconcileSessionBeads_ConfigDriftScriptsUnreadableKeepsBaselineForResum
 		t.Errorf("stderr must report the failed read, got %q", env.stderr.String())
 	}
 }
+
+func TestReconcileSessionBeads_ConfigDriftScriptsUnreadableReportedForFreshWake(t *testing.T) {
+	env, session, _ := setupScriptsDrift(t, config.Agent{Name: "worker", WakeMode: "fresh"}, "", "active", nil)
+	env.desiredState["scripts-drift-1"].Hints.CopyFiles[1].ContentHash = ""
+	before := env.sessionInfo(session.ID).StartedConfigHash
+
+	env.reconcile([]beads.Bead{session})
+
+	if ds := env.dt.get(session.ID); ds != nil {
+		t.Fatalf("unreadable scripts must not drain, got drain=%+v stderr=%s", ds, env.stderr.String())
+	}
+	if got := env.sessionInfo(session.ID).StartedConfigHash; got != before {
+		t.Errorf("started_config_hash = %q, want unchanged %q", got, before)
+	}
+	if !strings.Contains(env.stderr.String(), "cannot read .gc/scripts") {
+		t.Errorf("stderr must report the failed read, got %q", env.stderr.String())
+	}
+}
