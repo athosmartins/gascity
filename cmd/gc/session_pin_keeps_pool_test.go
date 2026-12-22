@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"io"
 	"testing"
@@ -8,6 +9,7 @@ import (
 
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/config"
+	"github.com/gastownhall/gascity/internal/runtime"
 	"github.com/gastownhall/gascity/internal/session"
 )
 
@@ -156,5 +158,68 @@ func TestPoolDemandReusesPinnedAsleepSession(t *testing.T) {
 				t.Fatalf("reused = %v, want %v", reused, tc.wantReuse)
 			}
 		})
+	}
+}
+
+// A pinned session that is running but absent from the desired state is left
+// running: the reconciler's orphan drain honours the pin.
+func TestPinnedRunningUndesiredSessionIsNotDrained(t *testing.T) {
+	for _, tc := range []struct {
+		pin       string
+		wantDrain bool
+	}{{pin: "true"}, {pin: "", wantDrain: true}} {
+		t.Run("pin="+tc.pin, func(t *testing.T) {
+			env := newReconcilerTestEnv()
+			env.cfg = &config.City{
+				Workspace: config.Workspace{Name: "test-city"},
+				Agents:    []config.Agent{{Name: "worker", StartCommand: "true", MaxActiveSessions: intPtr(2)}},
+			}
+			_ = env.sp.Start(context.Background(), "worker-bd-123", runtime.Config{Command: "true"})
+			bead := env.createSessionBead("worker-bd-123", "worker")
+			env.markSessionActive(&bead)
+			env.setSessionMetadata(&bead, map[string]string{
+				poolManagedMetadataKey: boolMetadata(true),
+				"pin_awake":            tc.pin,
+			})
+
+			env.reconcile([]beads.Bead{bead})
+
+			if got := env.dt.get(bead.ID) != nil; got != tc.wantDrain {
+				t.Fatalf("pin=%q: draining = %v, want %v; stderr=%s", tc.pin, got, tc.wantDrain, env.stderr.String())
+			}
+		})
+	}
+}
+
+// A reboot without `gc stop` leaves a pinned session active since before the
+// boot with no runtime server. The pre-boot reap must not close it.
+func TestPreBootReapKeepsPinnedSession(t *testing.T) {
+	boot := time.Now().Add(-10 * time.Minute)
+	withHostBootTime(t, boot, nil)
+	sp := newDeadRuntimeArtifactProvider()
+	sp.listErr = serverAbsentListErr()
+
+	preBoot := func(id string, extra map[string]string) beads.Bead {
+		meta := map[string]string{"session_name": id, "template": "worker", "state": "active"}
+		for k, v := range extra {
+			meta[k] = v
+		}
+		return beads.Bead{ID: id, Status: "open", Type: sessionBeadType, CreatedAt: boot.Add(-time.Hour), Metadata: meta}
+	}
+	store, snapshot := preBootReapFixture([]beads.Bead{
+		preBoot("s-pinned-manual", map[string]string{"pin_awake": "true", "session_origin": "manual"}),
+		preBoot("s-pinned-pool", map[string]string{"pin_awake": "true", poolManagedMetadataKey: boolMetadata(true)}),
+		preBoot("s-unpinned", nil),
+	})
+	cfg := &config.City{Agents: []config.Agent{{Name: "worker", StartCommand: "true"}}}
+
+	var stderr bytes.Buffer
+	cleanupDeadRuntimeSessionCorpses("", store, nil, cfg, snapshot, nil, sp, nil, &stderr)
+
+	for id, want := range map[string]string{"s-pinned-manual": "open", "s-pinned-pool": "open", "s-unpinned": "closed"} {
+		b, err := store.Get(id)
+		if err != nil || b.Status != want {
+			t.Errorf("%s: status=%q err=%v, want %s; stderr=%s", id, b.Status, err, want, stderr.String())
+		}
 	}
 }
