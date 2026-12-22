@@ -3398,7 +3398,7 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 							}
 							continue
 						}
-						// A resume-wake session (interactive crew) is never
+						// A live resume-wake session (interactive crew) is not
 						// restarted for a scripts-only drift: the staged copy
 						// is inert and the restart would cut a live
 						// conversation. A creating session keeps the normal
@@ -3407,7 +3407,7 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 						// path; falhou/ilegível → same for the stored breakdown.
 						if cfgAgent.EffectiveWakeMode() == "resume" && stateBeforeHeal != sessionpkg.StateCreating &&
 							!sessionIsGateReviewerTemplate(infoByID[id], cfg) &&
-							runtime.ConfigDriftIsCopyEntryContentOnly(infoByID[id].CoreHashBreakdown, agentCfg, runtime.ScriptsCopyRelDst) {
+							runtime.ConfigDriftIsCopyEntryContentOnly(storedHash, infoByID[id].CoreHashBreakdown, agentCfg, runtime.ScriptsCopyRelDst) {
 							// vazio → an empty probed hash is a failed read (an
 							// empty tree still hashes); falhou/ilegível → keep the
 							// stored baseline, drain nothing, report it.
@@ -3418,7 +3418,7 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 										"active_reason": "resume_scripts_unreadable",
 									}))
 								}
-								continue
+								goto driftLeftAlone
 							}
 							// vazio → n/a, this is a write; falhou → the stale
 							// hash stays, nothing is restarted, and the next tick
@@ -3429,7 +3429,7 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 							}
 							if acceptErr != nil {
 								fmt.Fprintf(stderr, "session reconciler: accepting scripts-only config drift in place for %s: %v\n", name, acceptErr) //nolint:errcheck
-								continue
+								goto driftLeftAlone
 							}
 							tick.apply(id, patch)
 							drainCancelled := cancelSessionConfigDriftDrainInfo(infoByID[id], sp, dt)
@@ -3440,7 +3440,48 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 									"drain_canceled": drainCancelled,
 								}))
 							}
-							continue
+							goto driftLeftAlone
+						}
+						// A fresh-wake worker (or gate-reviewer) is not restarted
+						// while still in async start, nor for a scripts-only drift.
+						// Decided ahead of the guards below: they exist to defer a
+						// drain, and their `continue` would drop a session that is
+						// not going to be drained out of the rest of the tick.
+						// Named sessions keep their own branch.
+						if !isNamedSessionInfo(infoByID[id]) &&
+							(cfgAgent.EffectiveWakeMode() == "fresh" || sessionIsGateReviewerTemplate(infoByID[id], cfg)) {
+							reason := ""
+							switch {
+							// A worker that just started has no assigned work and no
+							// verdict yet, so neither guard below sees it. Draining
+							// or relaunching it now loses the whole dispatch.
+							case withinAsyncStartDriftWindow(infoByID[id], stateBeforeHeal, pendingCreateStartedAtBeforeHeal, clk.Now()):
+								reason = "ephemeral_async_start"
+								fmt.Fprintf(stdout, "Skipping config-drift drain for '%s': fresh-wake session in async start\n", name) //nolint:errcheck
+							// The staged scripts tree is inert for a fresh-wake
+							// session (city scripts are read fresh at use), so a
+							// restart only to re-copy it burns the dispatch.
+							// vazio → no stored breakdown, not scripts-only, normal
+							// drain; falhou/ilegível → same for the stored breakdown.
+							// An unreadable current tree also answers scripts-only:
+							// no drain, baseline kept, reported.
+							case runtime.ConfigDriftIsCopyEntryContentOnly(storedHash, infoByID[id].CoreHashBreakdown, agentCfg, runtime.ScriptsCopyRelDst):
+								if copyEntryContentUnreadable(agentCfg, runtime.ScriptsCopyRelDst) {
+									reason = "fresh_scripts_unreadable"
+									fmt.Fprintf(stderr, "config-drift %s: cannot read %s; baseline kept, session not drained\n", name, runtime.ScriptsCopyRelDst) //nolint:errcheck
+								} else {
+									reason = "ephemeral_scripts_content_only"
+									fmt.Fprintf(stdout, "Skipping config-drift drain for '%s': scripts-only content drift (fresh-wake session)\n", name) //nolint:errcheck
+								}
+							}
+							if reason != "" {
+								if trace != nil {
+									trace.RecordDecision(TraceSiteReconcilerConfigDrift, TraceReasonConfigDrift, TraceOutcomeDeferredActive, tp.TemplateName, name, configDriftTracePayload(storedHash, currentHash, driftedFields, traceRecordPayload{
+										"active_reason": reason,
+									}))
+								}
+								goto driftLeftAlone
+							}
 						}
 						if isNamedSessionInfo(infoByID[id]) {
 							// Defer config-drift restart for named sessions
@@ -3591,42 +3632,6 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 								fmt.Fprintf(stdout, "Skipping config-drift drain for '%s': gate-reviewer mid-review (pending verdict)\n", name) //nolint:errcheck
 								continue
 							}
-							// A fresh-wake worker (or gate-reviewer) that just
-							// started has no assigned work and no verdict yet, so
-							// neither probe above sees it. Draining or relaunching
-							// it now loses the whole dispatch.
-							freshWake := cfgAgent.EffectiveWakeMode() == "fresh" || sessionIsGateReviewerTemplate(infoByID[id], cfg)
-							if freshWake && withinAsyncStartDriftWindow(infoByID[id], stateBeforeHeal, pendingCreateStartedAtBeforeHeal, clk.Now()) {
-								if trace != nil {
-									trace.RecordDecision(TraceSiteReconcilerConfigDrift, TraceReasonConfigDrift, TraceOutcomeDeferredActive, tp.TemplateName, name, configDriftTracePayload(storedHash, currentHash, driftedFields, traceRecordPayload{
-										"active_reason": "ephemeral_async_start",
-									}))
-								}
-								fmt.Fprintf(stdout, "Skipping config-drift drain for '%s': fresh-wake session in async start\n", name) //nolint:errcheck
-								continue
-							}
-							// The staged scripts tree is inert for a fresh-wake
-							// session (city scripts are read fresh at use), so a
-							// restart only to re-copy it burns the dispatch.
-							// vazio → no stored breakdown, not scripts-only,
-							// normal drain; falhou/ilegível → same for the stored
-							// breakdown. An unreadable current tree also answers
-							// scripts-only: no drain, baseline kept, reported.
-							if freshWake && runtime.ConfigDriftIsCopyEntryContentOnly(infoByID[id].CoreHashBreakdown, agentCfg, runtime.ScriptsCopyRelDst) {
-								reason := "ephemeral_scripts_content_only"
-								if copyEntryContentUnreadable(agentCfg, runtime.ScriptsCopyRelDst) {
-									reason = "fresh_scripts_unreadable"
-									fmt.Fprintf(stderr, "config-drift %s: cannot read %s; baseline kept, session not drained\n", name, runtime.ScriptsCopyRelDst) //nolint:errcheck
-								} else {
-									fmt.Fprintf(stdout, "Skipping config-drift drain for '%s': scripts-only content drift (fresh-wake session)\n", name) //nolint:errcheck
-								}
-								if trace != nil {
-									trace.RecordDecision(TraceSiteReconcilerConfigDrift, TraceReasonConfigDrift, TraceOutcomeDeferredActive, tp.TemplateName, name, configDriftTracePayload(storedHash, currentHash, driftedFields, traceRecordPayload{
-										"active_reason": reason,
-									}))
-								}
-								continue
-							}
 							if launchOnlyDrift {
 								relaunched, launchBatch := relaunchAgentForLaunchDrift(ctx, sp, sessFront, infoByID[id], name,
 									tp, cityPath, cfg, store, storedHash, currentHash, storedProvision, storedLaunch,
@@ -3668,6 +3673,11 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 						}
 					}
 
+				driftLeftAlone:
+					// Also reached by goto for a drift the session is not restarted
+					// for. That drift lasts as long as the session, so it must not
+					// `continue`: live re-apply, max session age, idle timeout and
+					// the wake/sleep pass below still apply.
 					if err := clearSessionConfigDriftDeferral(infoByID[id], sessFront); err != nil {
 						fmt.Fprintf(stderr, "session reconciler: clearing config-drift deferral for %s: %v\n", name, err) //nolint:errcheck
 					}

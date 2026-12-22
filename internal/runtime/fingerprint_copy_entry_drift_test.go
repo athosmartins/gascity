@@ -20,7 +20,16 @@ func TestConfigDriftIsCopyEntryContentOnly(t *testing.T) {
 		t.Fatalf("marshaling breakdown: %v", err)
 	}
 	stored := string(breakdown)
+	base := with("cmd", settings("s1"), scripts("h1"))
+	storedHash := CoreFingerprint(base)
 	changed := with("cmd", settings("s1"), scripts("h2"))
+
+	withUpstream := func(c Config) Config { c.Upstream = "other"; return c }
+	withOperatorEnv := func(c Config) Config { c.OperatorEnv = map[string]string{"K": "v"}; return c }
+	otherBreakdown, err := json.Marshal(CoreFingerprintBreakdown(with("cmd", settings("s1"), scripts("h9"))))
+	if err != nil {
+		t.Fatalf("marshaling breakdown: %v", err)
+	}
 
 	for _, tc := range []struct {
 		name    string
@@ -37,12 +46,16 @@ func TestConfigDriftIsCopyEntryContentOnly(t *testing.T) {
 		{"entry added", stored, with("cmd", settings("s1"), scripts("h2"), CopyEntry{Src: "/x", RelDst: "x"}), false},
 		{"entry removed", stored, with("cmd", scripts("h2")), false},
 		{"scripts entry no longer probed", stored, with("cmd", settings("s1"), CopyEntry{Src: "/city/scripts", RelDst: ScriptsCopyRelDst}), false},
+		{"scripts and upstream", stored, withUpstream(changed), false},
+		{"scripts and operator env", stored, withOperatorEnv(changed), false},
+		{"scripts and entries reordered", stored, with("cmd", scripts("h2"), settings("s1")), false},
+		{"stored scripts hash is not the one fingerprinted", string(otherBreakdown), changed, false},
 		{"nothing stored", "", changed, false},
 		{"legacy map payload", `{"CopyFiles":"abc"}`, changed, false},
 		{"unreadable payload", "{", changed, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := ConfigDriftIsCopyEntryContentOnly(tc.stored, tc.current, ScriptsCopyRelDst); got != tc.want {
+			if got := ConfigDriftIsCopyEntryContentOnly(storedHash, tc.stored, tc.current, ScriptsCopyRelDst); got != tc.want {
 				t.Errorf("ConfigDriftIsCopyEntryContentOnly() = %v, want %v", got, tc.want)
 			}
 		})
