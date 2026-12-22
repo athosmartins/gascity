@@ -1960,6 +1960,15 @@ func tryDeliverQueuedNudgesByPoller(target nudgeTarget, store, sessStore beads.S
 		Wake:     worker.NudgeWakeLiveOnly,
 	})
 	if err != nil {
+		if errors.Is(err, runtime.ErrNudgeDeferred) {
+			// The session shows an open selection menu (ga-0kr62ou): not a
+			// failure and not an attempt, just not now. Keep the reminders
+			// queued; the poller retries on its next round.
+			if recErr := releaseQueuedNudgeClaims(target.cityPath, queuedNudgeIDs(items)); recErr != nil {
+				return false, recErr
+			}
+			return false, nil
+		}
 		telemetry.RecordNudge(context.Background(), target.agentKey(), err)
 		if retryAt, released := queuedNudgeReleaseAfter(err, time.Now()); released {
 			if recErr := releaseQueuedNudgeClaimsUntil(target.cityPath, queuedNudgeIDs(items), retryAt); recErr != nil {

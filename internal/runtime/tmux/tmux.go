@@ -4363,6 +4363,12 @@ func (t *Tmux) snapshotPaneIdleWithPrefix(session, promptPrefix string) (bool, e
 		return false, nil
 	}
 
+	// The same holds for an open AskUserQuestion menu, which the approval
+	// parser does not recognize (ga-0kr62ou).
+	if paneShowsOpenMenu(lines) {
+		return false, nil
+	}
+
 	// Scan captured lines for the prompt prefix.
 	// Claude Code renders a status bar below the prompt line,
 	// so the prompt may not be the last non-empty line.
@@ -4584,6 +4590,50 @@ func codexTranscriptTailContainsTurnAborted(tail string) bool {
 // "·"/"•" separator so it does NOT match idle chrome — "(ctrl+o to expand)",
 // "(main)", "⏱️ Jun 4 02:57:04", or the "✻ Worked for 3m 38s" done marker.
 var claudeBusySpinnerRe = regexp.MustCompile(`\([0-9]+[ms][^)]*[·•]`)
+
+// openMenuObservationLines bounds how far up the pane an open selection menu is
+// looked for: the menu is the bottom of the screen while it waits for a human,
+// so a menu left in scrollback by an earlier turn must not count.
+const openMenuObservationLines = 20
+
+// menuChatOptionRe matches the last option every Claude Code AskUserQuestion
+// menu ends with ("4. Chat about this"), with or without the selection cursor.
+var menuChatOptionRe = regexp.MustCompile(`^(?:❯\s*)?[0-9]+\.\s+Chat about this$`)
+
+// paneShowsOpenMenu reports whether the bottom of the captured pane is an open
+// Claude Code selection menu (AskUserQuestion or a tool-permission dialog)
+// that is waiting for a human. Such a menu paints its highlighted option as
+// "❯ 1. <label>", which starts with the ready-prompt prefix, and shows no
+// "esc to interrupt" footer, so neither the prompt scan nor
+// paneContainsBusyIndicator can tell it from an idle prompt; and text typed
+// into it is recorded as the human's answer (ga-0kr62ou).
+//
+// Both markers are anchored at the start of a line, so agent prose that merely
+// quotes them ("⏺ the footer says Enter to select ...") does not match.
+func paneShowsOpenMenu(lines []string) bool {
+	seen := 0
+	for i := len(lines) - 1; i >= 0 && seen < openMenuObservationLines; i-- {
+		trimmed := strings.TrimSpace(strings.ReplaceAll(lines[i], "\u00a0", " "))
+		if trimmed == "" {
+			continue
+		}
+		seen++
+		if strings.HasPrefix(trimmed, "Enter to select") || menuChatOptionRe.MatchString(trimmed) {
+			return true
+		}
+	}
+	return false
+}
+
+// HasOpenMenu reports whether the session's pane currently shows an open
+// selection menu (see paneShowsOpenMenu).
+func (t *Tmux) HasOpenMenu(session string) (bool, error) {
+	lines, err := t.CapturePaneLines(session, promptObservationLines)
+	if err != nil {
+		return false, err
+	}
+	return paneShowsOpenMenu(lines), nil
+}
 
 // paneContainsBusyIndicator checks captured pane lines for signs that the agent
 // is actively processing. Agent TUIs surface this differently: older Claude Code

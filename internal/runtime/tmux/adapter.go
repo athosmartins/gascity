@@ -577,6 +577,14 @@ func (p *Provider) Nudge(name string, content []runtime.ContentBlock) error {
 			p.tm.DismissModelSwitchModalIfPresent(name)
 		}
 	}
+	// The wait above is best-effort and falls through on timeout, which is
+	// right for a busy agent (Claude queues the text) but wrong for an open
+	// selection menu: the text would be taken as the human's answer
+	// (ga-0kr62ou). A failed capture (session gone) falls through to the
+	// pre-existing behaviour. NudgeNow stays the explicit override.
+	if open, err := p.tm.HasOpenMenu(name); err == nil && open {
+		return fmt.Errorf("%w: %s", runtime.ErrNudgeDeferred, name)
+	}
 	return p.NudgeNow(name, content)
 }
 

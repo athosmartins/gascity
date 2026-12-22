@@ -71,6 +71,15 @@ func (p *providerMissNudgeProvider) NudgeNow(name string, content []runtime.Cont
 	return fmt.Errorf("%w: provider does not own %q", runtime.ErrSessionNotFound, name)
 }
 
+type menuOpenNudgeProvider struct {
+	*runtime.Fake
+}
+
+func (p *menuOpenNudgeProvider) Nudge(name string, content []runtime.ContentBlock) error {
+	_ = p.Fake.Nudge(name, content)
+	return fmt.Errorf("%w: %s", runtime.ErrNudgeDeferred, name)
+}
+
 type missingNudgeBeadStore struct {
 	*beads.MemStore
 	missingID string
@@ -3184,6 +3193,55 @@ func TestTryDeliverQueuedNudgesByPollerKeepsACPProviderMissRecoverable(t *testin
 	}
 	if pending[0].Attempts != 0 {
 		t.Fatalf("attempts = %d, want 0 for transient ACP provider miss", pending[0].Attempts)
+	}
+}
+
+// ga-0kr62ou: a session whose terminal shows an open selection menu is not a
+// failed delivery: the reminder stays queued, with no attempt burned and no
+// dead letter, however many rounds the menu stays open.
+func TestTryDeliverQueuedNudgesByPollerKeepsReminderQueuedWhileMenuOpen(t *testing.T) {
+	t.Setenv("GC_BEADS", "file")
+	dir := t.TempDir()
+	now := time.Now().Add(-1 * time.Minute)
+	if err := enqueueQueuedNudge(dir, newQueuedNudge("worker", "[mail] You have mail from human", now)); err != nil {
+		t.Fatalf("enqueueQueuedNudge: %v", err)
+	}
+
+	fake := &menuOpenNudgeProvider{Fake: runtime.NewFake()}
+	if err := fake.Start(context.Background(), "sess-worker", runtime.Config{}); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	idleSince := time.Now().Add(-10 * time.Second)
+	fake.Activity = map[string]time.Time{"sess-worker": idleSince}
+
+	target := nudgeTarget{
+		cityPath:    dir,
+		transport:   "acp",
+		agent:       config.Agent{Name: "worker", Session: "acp"},
+		resolved:    &config.ResolvedProvider{Name: "codex"},
+		sessionName: "sess-worker",
+	}
+	obs := worker.LiveObservation{Running: true, LastActivity: &idleSince}
+
+	for i := 0; i < defaultQueuedNudgeMaxAttempts+2; i++ {
+		delivered, err := tryDeliverQueuedNudgesByPoller(target, openNudgeBeadStore(dir).Store, openNudgeBeadStore(dir).Store, fake, 3*time.Second, obs)
+		if err != nil {
+			t.Fatalf("tryDeliverQueuedNudgesByPoller round %d: %v", i+1, err)
+		}
+		if delivered {
+			t.Fatalf("delivered = true on round %d, want the reminder held while the menu is open", i+1)
+		}
+	}
+
+	pending, inFlight, dead, err := listQueuedNudgesForTarget(dir, target, time.Now())
+	if err != nil {
+		t.Fatalf("listQueuedNudgesForTarget: %v", err)
+	}
+	if len(pending) != 1 || len(inFlight) != 0 || len(dead) != 0 {
+		t.Fatalf("pending/inFlight/dead = %d/%d/%d, want 1/0/0", len(pending), len(inFlight), len(dead))
+	}
+	if pending[0].Attempts != 0 {
+		t.Fatalf("attempts = %d, want 0: an open menu is not a failed delivery", pending[0].Attempts)
 	}
 }
 
