@@ -75,6 +75,29 @@ func TestSuspendStopsSessionWithHeldConfigDrift(t *testing.T) {
 			return namedDriftEnv(plainCrewCommand, map[string]string{"pin_awake": "true"})
 		}},
 	} {
+		t.Run(tc.name+"/not suspended", func(t *testing.T) {
+			env, session := tc.setup(t)
+			staleHash := storedConfigHash(t, env.store, session.ID)
+
+			// Two ticks: the second sees what the first one wrote.
+			for range 2 {
+				env.reconcile([]beads.Bead{session})
+				if ds := env.dt.get(session.ID); ds != nil {
+					t.Fatalf("held drift must not drain the session; drain=%+v stderr=%s", ds, env.stderr.String())
+				}
+				fresh, err := env.store.Get(session.ID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				session = fresh
+			}
+			if !env.sp.IsRunning(env.sessionInfo(session.ID).SessionNameMetadata) {
+				t.Fatalf("held drift must keep the runtime; stderr=%s", env.stderr.String())
+			}
+			if got := storedConfigHash(t, env.store, session.ID); got != staleHash {
+				t.Fatalf("the drift must stay pending; stored=%q want %q", got, staleHash)
+			}
+		})
 		t.Run(tc.name, func(t *testing.T) {
 			env, session := tc.setup(t)
 			suspendSessionMetadata(env, &session)
