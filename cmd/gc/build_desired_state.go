@@ -3058,9 +3058,12 @@ func discoverSessionBeadsWithRoots(
 		// one. Without it in desired state nothing ever wakes it.
 		//
 		// vazio → not pinned, the pool filters below apply; falhou/ilegível → a
-		// template with no agent reads as not pinned; an unreadable suspension
-		// file leaves the configured suspension in charge (pinWakesSession).
-		pinned := pinWakesSession(cfg, bp.cityPath, info)
+		// template with no agent reads as not pinned, and so does an unreadable
+		// suspension file: the pin adds no desired entry (pinWakesSession).
+		pinned, pinErr := pinWakesSession(cfg, bp.cityPath, info)
+		if pinErr != nil {
+			fmt.Fprintf(stderr, "buildDesiredState: reading suspension state for pinned %s: %v\n", info.ID, pinErr) //nolint:errcheck
+		}
 		if !sessionAlreadyDesired && !isManualSessionInfoForAgent(info, cfgAgent) && !isNamedSessionInfo(info) &&
 			desiredHasCanonicalNonExpandingPoolSession(desired, template, cfgAgent) && staleNonExpandingPoolSessionBeadInfo(cfgAgent, info) {
 			continue
