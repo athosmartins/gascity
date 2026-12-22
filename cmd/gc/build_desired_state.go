@@ -3054,6 +3054,12 @@ func discoverSessionBeadsWithRoots(
 			continue
 		}
 		roots[template] = true
+		// ga-esorlre.6: the pool wanting zero sessions does not apply to a pinned
+		// one. Without it in desired state nothing ever wakes it.
+		//
+		// vazio → not pinned, the pool filters below apply; falhou/ilegível → see
+		// pinWakesSession: the pool filters apply.
+		pinned := pinWakesSession(cfg, bp.cityPath, info)
 		if !sessionAlreadyDesired && !isManualSessionInfoForAgent(info, cfgAgent) && !isNamedSessionInfo(info) &&
 			desiredHasCanonicalNonExpandingPoolSession(desired, template, cfgAgent) && staleNonExpandingPoolSessionBeadInfo(cfgAgent, info) {
 			continue
@@ -3096,10 +3102,10 @@ func discoverSessionBeadsWithRoots(
 			poolPartialAlive := (poolScaleCheckPartial || namedScaleCheckPartial) &&
 				(isPendingPoolCreateInfo(info) || (!creating && scaleCheckPartialSessionPreservableInfo(info)))
 			if controllerManagedPool && !manualSession && !isNamedSessionInfo(info) &&
-				!sessionAlreadyDesired && !templateDesired && !poolPartialAlive {
+				!sessionAlreadyDesired && !templateDesired && !poolPartialAlive && !pinned {
 				continue
 			}
-			if !manualSession && (!creating || isStaleCreatingInfo(info)) && !templateDesired && !pendingCreate && !scaleCheckPartial {
+			if !manualSession && (!creating || isStaleCreatingInfo(info)) && !templateDesired && !pendingCreate && !scaleCheckPartial && !pinned {
 				continue
 			}
 		}
