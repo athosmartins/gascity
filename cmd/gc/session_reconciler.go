@@ -2450,7 +2450,8 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 					// for it to stop.
 					//
 					// vazio → not pinned or suspended, drained as before; falhou →
-					// the suspension state is unreadable: not drained this tick.
+					// the suspension state is unreadable: without a sleep intent,
+					// not drained this tick.
 					pinWakes, pinErr := pinWakesSession(cfg, cityPath, infoByID[id])
 					if pinErr != nil {
 						fmt.Fprintf(stderr, "session reconciler: reading suspension state for pinned %s: %v\n", name, pinErr) //nolint:errcheck
@@ -6128,7 +6129,7 @@ func pinKeepsSession(cfg *config.City, info sessionpkg.Info) bool {
 //
 // vazio → not kept by a pin, or no suspension state file (the configured
 // suspension applies): a nil error; falhou/ilegível → false and the read error.
-// The caller must then neither wake nor stop the session.
+// The caller must then not wake the session, nor stop it on that account alone.
 func pinWakesSession(cfg *config.City, cityPath string, info sessionpkg.Info) (bool, error) {
 	if !pinKeepsSession(cfg, info) {
 		return false, nil
