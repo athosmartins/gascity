@@ -14,8 +14,8 @@ import (
 //
 // The never-started lease (pendingCreateNeverStartedTimeout, 10 min) used to be
 // anchored on pending_create_started_at / CreatedAt. That assumes a tick looks at a
-// new create within a few minutes. Under load the tick is serial and takes 10-13 min
-// (demand_snapshot.load alone is ~6 min), so a `gc session new --no-attach` made just
+// new create within a few minutes. On the 1.1.1 engine under load the serial tick took
+// 10-13 min (demand_snapshot.load alone ~6 min), so a `gc session new --no-attach` made just
 // after tick N took its session snapshot is first seen by tick N+1, 10-13 min later.
 // By then the lease is already spent: tick N+1 rolls the create back
 // ("lease expired and no live runtime") in its reconcile pass, BEFORE its start phase
@@ -25,13 +25,14 @@ import (
 //
 // A create that no tick has examined cannot be dead: nothing has had the chance to
 // start it. So the lease only starts counting at the first tick that saw it. A create
-// that a tick examined and did not start (and the wake budget did not defer: that case
+// that a tick examined and did not start (and the start budget did not defer: that case
 // has its own hold, session_wake_budget_hold.go) still rolls back 10 min after that
 // tick, as before.
 //
 // The table is in memory only. It is filled by the controller's own session snapshot
-// load (CityRuntime.loadSessionBeadSnapshotWithPartial, the first session read of every
-// tick and of startup), never by the predicate. Two consequences, both on purpose:
+// load (CityRuntime.loadSessionBeadSnapshotWithPartial, which every tick and startup
+// run before their reaper and reconcile pass), never by the predicate. Two
+// consequences, both on purpose:
 //   - A session no controller snapshot has registered (unit tests of the predicates, the
 //     CLI) keeps the old CreatedAt-anchored behaviour exactly.
 //   - A supervisor restart drops it, which only gives every pending create one more
@@ -77,12 +78,12 @@ func isNeverStartedPendingCreate(i sessionpkg.Info) bool {
 }
 
 // notePendingCreatesSeenByTick records, once per create, the first tick that saw it,
-// and forgets every session that is no longer a never-started pending create. The
-// controller calls it on every successful session snapshot load, which is before any
-// lease predicate of the tick (the stuck-creating reaper and the reconcile pass).
+// and forgets every session that is no longer a never-started pending create.
+// CityRuntime calls it on each successful session snapshot load of its own, ahead of
+// the tick's stuck-creating reaper and reconcile pass.
 //
-// sessions is the session snapshot of the city at cityPath. An empty snapshot changes nothing: it
-// cannot tell "no creates left" from "the read came back empty", and pruning on it
+// sessions is the session snapshot of the city at cityPath. An empty snapshot
+// changes nothing: it cannot tell "no creates left" from "the read came back empty", and pruning on it
 // would send every still-pending create back to the CreatedAt anchor (the old, earlier
 // rollback). Pruning is only for memory; a pruned entry that is registered again later
 // just starts that create's lease later, never earlier.

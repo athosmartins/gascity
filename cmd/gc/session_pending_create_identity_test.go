@@ -13,6 +13,7 @@ import (
 	"github.com/gastownhall/gascity/internal/events"
 	"github.com/gastownhall/gascity/internal/runtime"
 	sessionpkg "github.com/gastownhall/gascity/internal/session"
+	"github.com/gastownhall/gascity/internal/session/sessiontest"
 )
 
 // flakyGetMetaProvider fails the first failCount GetMeta calls with err before
@@ -115,6 +116,52 @@ func TestReconcileSessionBeads_UnreadableIdentityKeepsPendingCreate(t *testing.T
 		configuredSessionNames(cfg, "test-city", store), cfg, sp, store, nil, nil, nil,
 		newDrainTracker(), map[string]int{"worker": 1}, false, map[string]bool{"worker": true}, "test-city",
 		nil, clk, events.Discard, time.Minute, 0, ioDiscard{}, ioDiscard{},
+	)
+
+	updated, err := store.Get(session.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if updated.Status == "closed" {
+		t.Fatalf("bead closed (%q) on an identity read that failed", updated.Metadata["close_reason"])
+	}
+	if updated.Metadata["pending_create_claim"] != "true" {
+		t.Fatalf("pending_create_claim = %q, want the claim untouched", updated.Metadata["pending_create_claim"])
+	}
+}
+
+// The start path meets the same case when the runtime is already up: it must
+// defer, not report "session exists" and roll the create back.
+func TestExecutePlannedStarts_UnreadableIdentityKeepsPendingCreate(t *testing.T) {
+	store := beads.NewMemStore()
+	clk := &clock.Fake{Time: time.Date(2026, 4, 26, 12, 1, 45, 0, time.UTC)}
+	session, err := store.Create(beads.Bead{
+		Title:  "worker",
+		Type:   sessionBeadType,
+		Labels: []string{sessionBeadLabel},
+		Metadata: creatingMeta(map[string]string{
+			"session_name":         "worker",
+			"template":             "worker",
+			"generation":           "2",
+			"continuation_epoch":   "1",
+			"instance_token":       "tok-worker",
+			"pending_create_claim": "true",
+		}),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sp := &flakyGetMetaProvider{Provider: identityTestRuntime(t, nil), failCount: 1000, err: errTmuxWedged}
+	cfg := &config.City{Agents: []config.Agent{{Name: "worker"}}}
+	tp := TemplateParams{Command: "worker", SessionName: "worker", TemplateName: "worker"}
+
+	executePlannedStarts(
+		context.Background(),
+		[]startCandidate{{info: sessiontest.SeedBead(t, session), tp: tp}},
+		cfg, map[string]TemplateParams{"worker": tp}, sp, store, "test-city", clk, events.Discard,
+		5*time.Second, ioDiscard{}, ioDiscard{},
+		withStartStabilityWaiter(immediateStartStabilityWaiter),
+		withSessionStaleKeyDetectionWaiter(immediateSessionStaleKeyDetectionWaiter),
 	)
 
 	updated, err := store.Get(session.ID)
