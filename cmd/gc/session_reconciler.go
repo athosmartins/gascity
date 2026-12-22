@@ -2442,6 +2442,23 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 					if configuredNames[name] {
 						reason = "suspended"
 					}
+					// ga-esorlre.6: a pinned session that missed desired state (its
+					// template failed to resolve this tick) keeps its runtime.
+					//
+					// vazio → not pinned or suspended, drained as before; falhou →
+					// see pinWakesSession.
+					if pinWakesSession(cfg, cityPath, infoByID[id]) {
+						if trace != nil {
+							template := normalizedSessionTemplateInfo(infoPostHeal, cfg)
+							if template == "" {
+								template = infoPostHeal.Template
+							}
+							trace.RecordDecision(TraceSiteReconcilerOrphaned, TraceReasonCode(reason), TraceOutcomeKeptOpen, template, name, traceRecordPayload{
+								"pinned": true,
+							})
+						}
+						continue
+					}
 					hasAssignedWork, assignedErr := sessionHasOpenAssignedWorkForConfigInfo(cityPath, cfg, store, rigStores, infoByID[id])
 					if assignedErr != nil {
 						fmt.Fprintf(stderr, "session reconciler: checking assigned work before %s drain for %s: %v\n", reason, name, assignedErr) //nolint:errcheck
@@ -2596,6 +2613,25 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 									"identity": identity,
 								})
 							}
+						}
+						continue
+					}
+					// ga-esorlre.6: the pool sweep leaves a pinned bead open; this
+					// close ran in the same tick and undid it. A pinned bead only
+					// gets here when it cannot be woken (suspended agent, template
+					// that failed to resolve): it stays parked until it can.
+					//
+					// vazio → not pinned, closed as before; falhou/ilegível → see
+					// pinKeepsSession: closed as before.
+					if pinKeepsSession(cfg, infoByID[id]) {
+						if trace != nil {
+							template := normalizedSessionTemplateInfo(infoByID[id], cfg)
+							if template == "" {
+								template = infoByID[id].Template
+							}
+							trace.RecordDecision(TraceSiteReconcilerCloseOrphan, TraceReasonCode(reason), TraceOutcomeKeptOpen, template, name, traceRecordPayload{
+								"pinned": true,
+							})
 						}
 						continue
 					}
@@ -6046,6 +6082,37 @@ func sessionPinnedAwakeInfo(info sessionpkg.Info) bool {
 	// any value other than "true" reads as not pinned (the field comes with the
 	// already-loaded session snapshot, there is no read of its own).
 	return strings.TrimSpace(info.PinAwake) == "true"
+}
+
+// pinKeepsSession reports whether gc session pin forbids closing this
+// non-named session: the pin is set, the session did not drain itself and its
+// agent is still configured. Suspension does not matter here: a suspended
+// agent's pinned session is left parked (see pinWakesSession). A demand-only
+// singleton counts too: `gc session pin` refuses to set a new pin there
+// (#6858), so one found on the bead was set by the operator earlier. Named
+// sessions follow upstream's own rule (pinnedConfiguredNamedSessionKillProtected).
+//
+// vazio → pin_awake is not "true": false, closed as before; falhou/ilegível →
+// no config or a template that resolves to no agent: false, closed as before.
+func pinKeepsSession(cfg *config.City, info sessionpkg.Info) bool {
+	if cfg == nil || !sessionPinnedAwakeInfo(info) || isNamedSessionInfo(info) || isDrainedSessionInfo(info) {
+		return false
+	}
+	return findAgentByTemplate(cfg, resolvedSessionTemplateInfo(info, cfg)) != nil
+}
+
+// pinWakesSession reports whether gc session pin also keeps a runtime for this
+// session: pinKeepsSession, and neither the city, the agent nor its rig is
+// suspended.
+//
+// vazio → not kept by a pin: false; falhou/ilegível → an unreadable suspension
+// state file reads as no runtime override, so the configured suspension applies.
+func pinWakesSession(cfg *config.City, cityPath string, info sessionpkg.Info) bool {
+	if !pinKeepsSession(cfg, info) {
+		return false
+	}
+	agent := findAgentByTemplate(cfg, resolvedSessionTemplateInfo(info, cfg))
+	return !isAgentEffectivelySuspendedWith(cfg, cityPath, agent, loadSuspensionStateBestEffort(cityPath))
 }
 
 // shouldDeferNamedSessionConfigDrift threads typed session.Info end to end

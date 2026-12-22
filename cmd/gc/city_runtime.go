@@ -3310,9 +3310,9 @@ func sweepUndesiredPoolSessionBeads(
 		// crew's bead 8 min after a boot as "no assigned work" and took the
 		// conversation armed on it. Unpin makes it sweepable again.
 		//
-		// vazio → not pinned, swept as before; falhou/ilegível → any value other
-		// than "true" is not a pin, swept as before.
-		if sessionPinnedAwakeInfo(info) {
+		// vazio → not pinned, swept as before; falhou/ilegível → see
+		// pinKeepsSession: swept as before.
+		if pinKeepsSession(cfg, info) {
 			continue
 		}
 		// Don't sweep beads that the reconciler still considers "start

@@ -67,44 +67,58 @@ func TestAttachedSessionSparedFromConfigDriftDrain(t *testing.T) {
 }
 
 // TestPinnedNamedSessionSparedFromConfigDriftRestart covers the named-session
-// path: a pinned, alive, always-named session in drift must not be killed and
-// restarted-in-place (which would lose conversation context). The shared
-// attached/pin guard (checked before the named restart branch) defers it.
+// path: a pinned, alive, on_demand named session in drift is neither stopped nor
+// started again. The protection is upstream's
+// pinnedConfiguredNamedSessionKillProtected (through
+// shouldDeferNamedSessionConfigDrift); our non-named pin guard runs after this
+// branch. The unpinned case proves the drift does restart without the pin.
 func TestPinnedNamedSessionSparedFromConfigDriftRestart(t *testing.T) {
-	env := newReconcilerTestEnv()
-	env.cfg = &config.City{
-		Workspace:     config.Workspace{Name: "test-city"},
-		Agents:        []config.Agent{{Name: "worker", StartCommand: "true"}},
-		NamedSessions: []config.NamedSession{{Template: "worker", Mode: "always"}},
-	}
-	sessionName := config.NamedSessionRuntimeName(env.cfg.Workspace.Name, env.cfg.Workspace, "worker")
-	env.desiredState[sessionName] = TemplateParams{
-		Command:                 "new-cmd",
-		SessionName:             sessionName,
-		TemplateName:            "worker",
-		ConfiguredNamedIdentity: "worker",
-		ConfiguredNamedMode:     "always",
-	}
-	_ = env.sp.Start(context.Background(), sessionName, runtime.Config{Command: "new-cmd"})
-	session := env.createSessionBead(sessionName, "worker")
-	env.markSessionActive(&session)
-	env.setSessionMetadata(&session, map[string]string{
-		namedSessionMetadataKey:      "true",
-		namedSessionIdentityMetadata: "worker",
-		namedSessionModeMetadata:     "always",
-		"started_config_hash":        runtime.CoreFingerprint(runtime.Config{Command: "test-cmd"}),
-		"pin_awake":                  "true",
-	})
+	for _, tc := range []struct {
+		pin         string
+		wantTouched bool
+	}{{pin: "true", wantTouched: false}, {pin: "", wantTouched: true}} {
+		t.Run("pin="+tc.pin, func(t *testing.T) {
+			env := newReconcilerTestEnv()
+			env.cfg = &config.City{
+				Workspace:     config.Workspace{Name: "test-city"},
+				Agents:        []config.Agent{{Name: "worker", StartCommand: "true"}},
+				NamedSessions: []config.NamedSession{{Template: "worker", Mode: "on_demand"}},
+			}
+			sessionName := config.NamedSessionRuntimeName(env.cfg.Workspace.Name, env.cfg.Workspace, "worker")
+			env.desiredState[sessionName] = TemplateParams{
+				Command:                 "new-cmd",
+				SessionName:             sessionName,
+				TemplateName:            "worker",
+				ConfiguredNamedIdentity: "worker",
+				ConfiguredNamedMode:     "on_demand",
+			}
+			_ = env.sp.Start(context.Background(), sessionName, runtime.Config{Command: "test-cmd"})
+			session := env.createSessionBead(sessionName, "worker")
+			env.markSessionActive(&session)
+			env.setSessionMetadata(&session, map[string]string{
+				namedSessionMetadataKey:      "true",
+				namedSessionIdentityMetadata: "worker",
+				namedSessionModeMetadata:     "on_demand",
+				"started_config_hash":        runtime.CoreFingerprint(runtime.Config{Command: "test-cmd"}),
+				"pin_awake":                  tc.pin,
+			})
+			before := len(env.sp.Calls)
 
-	env.reconcile([]beads.Bead{session})
+			env.reconcile([]beads.Bead{session})
 
-	if !env.sp.IsRunning(sessionName) {
-		t.Fatalf("ga-84rm: pinned named session must NOT be restarted/killed on config drift; stderr=%s",
-			env.stderr.String())
-	}
-	if ds := env.dt.get(session.ID); ds != nil {
-		t.Fatalf("ga-84rm: pinned named session must NOT be drained on config drift; got drain=%+v stderr=%s",
-			ds, env.stderr.String())
+			var touched []string
+			for _, call := range env.sp.Calls[before:] {
+				if call.Method == "Stop" || call.Method == "Start" {
+					touched = append(touched, call.Method)
+				}
+			}
+			if ds := env.dt.get(session.ID); ds != nil {
+				touched = append(touched, "drain:"+ds.reason)
+			}
+			if got := len(touched) > 0; got != tc.wantTouched {
+				t.Fatalf("pin=%q: stop/start/drain = %v, want any=%v; stderr=%s", tc.pin, touched, tc.wantTouched, env.stderr.String())
+			}
+		})
 	}
 }
 
