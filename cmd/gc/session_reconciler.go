@@ -2442,8 +2442,8 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 					if configuredNames[name] {
 						reason = "suspended"
 					}
-					// ga-esorlre.6: a pinned session that missed desired state (its
-					// template failed to resolve this tick) keeps its runtime.
+					// ga-esorlre.6: a pinned session that missed desired state (for
+					// example, its template failed to resolve) keeps its runtime.
 					//
 					// vazio → not pinned or suspended, drained as before; falhou →
 					// see pinWakesSession.
@@ -2616,10 +2616,10 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 						}
 						continue
 					}
-					// ga-esorlre.6: the pool sweep leaves a pinned bead open; this
-					// close ran in the same tick and undid it. A pinned bead only
-					// gets here when it cannot be woken (suspended agent, template
-					// that failed to resolve): it stays parked until it can.
+					// ga-esorlre.6: the pool sweep leaves a pinned bead open, and
+					// without this check the close below undid that in the same
+					// tick. A pinned bead that desired state left out (suspended
+					// agent, template that failed to resolve) stays parked.
 					//
 					// vazio → not pinned, closed as before; falhou/ilegível → see
 					// pinKeepsSession: closed as before.
@@ -6084,9 +6084,10 @@ func sessionPinnedAwakeInfo(info sessionpkg.Info) bool {
 	return strings.TrimSpace(info.PinAwake) == "true"
 }
 
-// pinKeepsSession reports whether gc session pin forbids closing this
-// non-named session: the pin is set, the session did not drain itself and its
-// agent is still configured. Suspension does not matter here: a suspended
+// pinKeepsSession reports whether the pin (gc session pin) exempts this
+// non-named session from the pool sweep, the orphan drain and close, and the
+// pre-boot reap: the pin is set, the session did not drain itself and its agent
+// is still configured. Suspension does not matter here: a suspended
 // agent's pinned session is left parked (see pinWakesSession). A demand-only
 // singleton counts too: `gc session pin` refuses to set a new pin there
 // (#6858), so one found on the bead was set by the operator earlier. Named
