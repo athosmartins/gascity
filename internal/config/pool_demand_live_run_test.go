@@ -3,6 +3,7 @@ package config
 import (
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -43,6 +44,47 @@ func liveRunCount(t *testing.T, bd string) string {
 	return strings.TrimSpace(runShellWithFakeBd(t, agent.EffectivePoolDemandQuery(), nil, bd))
 }
 
+// liveRunCapture runs a generated query and returns both streams and the exit
+// status. extra holds further fake executables placed ahead of the real ones.
+func liveRunCapture(t *testing.T, command, bd string, extra map[string]string) (stdout, stderr string, exit int) {
+	t.Helper()
+	requireJQ(t)
+	tmp := t.TempDir()
+	files := map[string]string{"bd": bd}
+	for name, script := range extra {
+		files[name] = script
+	}
+	for name, script := range files {
+		if err := os.WriteFile(filepath.Join(tmp, name), []byte(script), 0o755); err != nil {
+			t.Fatalf("write fake %s: %v", name, err)
+		}
+	}
+	stdout, stderr, exit = runShellCommandCapture(t, command, []string{"PATH=" + tmp + ":" + os.Getenv("PATH"), "GC_SESSION_ORIGIN=ephemeral"})
+	return strings.TrimSpace(stdout), stderr, exit
+}
+
+func liveRunAgent() *Agent { return &Agent{Name: "worker", Dir: "hello-world"} }
+
+// requireNotes checks the "could not read" lines a query wrote: one per lookup
+// it could not verify, each naming what it kept.
+func requireNotes(t *testing.T, stderr string, want ...string) {
+	t.Helper()
+	var notes []string
+	for _, line := range strings.Split(stderr, "\n") {
+		if strings.HasPrefix(line, "pool-demand: could not read") {
+			notes = append(notes, line)
+		}
+	}
+	if len(notes) != len(want) {
+		t.Fatalf("notes = %q (stderr %q), want %d", notes, stderr, len(want))
+	}
+	for i := range want {
+		if notes[i] != want[i] {
+			t.Errorf("note %d = %q, want %q", i, notes[i], want[i])
+		}
+	}
+}
+
 func requireServed(t *testing.T, got string, absent, present []string) {
 	t.Helper()
 	for _, id := range absent {
@@ -71,16 +113,40 @@ func TestEffectiveWorkQueryRoutedQueueKeepsStoryWithoutLiveMoleculeStep(t *testi
 	for name, reply := range map[string]string{
 		"closed or unknown molecule": `printf '[]'`,
 		"pretty-printed empty array": `printf '[\n]\n'`,
-		"error object on stdout":     `printf '{"error":"boom"}'`,
-		"non-zero exit":              `printf 'database is locked' >&2; exit 1`,
-		"empty stdout":               `exit 0`,
-		"not json":                   `printf '[oops]'`,
 	} {
 		t.Run(name, func(t *testing.T) {
-			got := liveRunWorkQuery(t, nil, liveRunBd(
+			got, stderr, exit := liveRunCapture(t, liveRunAgent().EffectiveWorkQuery(), liveRunBd(
 				`[{"id":"story","metadata":{"molecule_id":"mol-x"}},{"id":"story-plain","metadata":{}}]`,
-				`  *"list --parent"*) `+reply+` ;;`))
+				`  *"list --parent"*) `+reply+` ;;`), nil)
+			if exit != 0 {
+				t.Fatalf("exit = %d: %s", exit, stderr)
+			}
 			requireServed(t, got, nil, []string{"story", "story-plain"})
+			requireNotes(t, stderr)
+		})
+	}
+}
+
+// A lookup that cannot be read keeps the story offered, but must not look like a
+// verified "no live run".
+func TestEffectiveWorkQueryRoutedQueueNotesUnreadableMoleculeLookup(t *testing.T) {
+	for name, reply := range map[string]string{
+		"error object on stdout": `printf '{"error":"boom"}'`,
+		"non-zero exit":          `printf 'database is locked\n' >&2; exit 1`,
+		"non-zero exit with []":  `printf '[]'; exit 1`,
+		"empty stdout":           `exit 0`,
+		"not json":               `printf '[oops]'`,
+		"two documents":          `printf '[] []'`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			got, stderr, exit := liveRunCapture(t, liveRunAgent().EffectiveWorkQuery(), liveRunBd(
+				`[{"id":"story","metadata":{"molecule_id":"mol-x"}},{"id":"story-plain","metadata":{}}]`,
+				`  *"list --parent"*) `+reply+` ;;`), nil)
+			if exit != 0 {
+				t.Fatalf("exit = %d: %s", exit, stderr)
+			}
+			requireServed(t, got, nil, []string{"story", "story-plain"})
+			requireNotes(t, stderr, "pool-demand: could not read the children of molecule mol-x - story kept")
 		})
 	}
 }
@@ -94,20 +160,62 @@ func TestEffectiveWorkQueryRoutedQueueExcludesStoryWithLiveSlingWrapper(t *testi
 	requireServed(t, got, []string{"story-slung"}, []string{"story-plain"})
 }
 
-// A dead wrapper is the story's way back to the pool, and a lookup that cannot
-// be read must not hide it either.
+// A dead wrapper is the story's way back to the pool.
 func TestEffectiveWorkQueryRoutedQueueKeepsStoryWithoutLiveSlingWrapper(t *testing.T) {
+	got, stderr, exit := liveRunCapture(t, liveRunAgent().EffectiveWorkQuery(), liveRunBd(
+		`[{"id":"story-slung","metadata":{"pilot.sling_bead":"wrap-x"}}]`,
+		`  *"list --id"*) printf '[]' ;;`), nil)
+	if exit != 0 {
+		t.Fatalf("exit = %d: %s", exit, stderr)
+	}
+	requireServed(t, got, nil, []string{"story-slung"})
+	requireNotes(t, stderr)
+}
+
+// An unreadable wrapper lookup must not hide the story either, and says which
+// stories went unverified.
+func TestEffectiveWorkQueryRoutedQueueNotesUnreadableSlingLookup(t *testing.T) {
 	for name, reply := range map[string]string{
-		"closed or unknown wrapper": `printf '[]'`,
-		"error object on stdout":    `printf '{"error":"boom"}'`,
-		"non-zero exit":             `printf 'database is locked' >&2; exit 1`,
-		"empty stdout":              `exit 0`,
+		"error object on stdout": `printf '{"error":"boom"}'`,
+		"non-zero exit":          `printf 'database is locked\n' >&2; exit 1`,
+		"non-zero exit with []":  `printf '[]'; exit 1`,
+		"empty stdout":           `exit 0`,
+		"not json":               `printf '[oops]'`,
+		"rows without an id":     `printf '[1]'`,
 	} {
 		t.Run(name, func(t *testing.T) {
-			got := liveRunWorkQuery(t, nil, liveRunBd(
-				`[{"id":"story-slung","metadata":{"pilot.sling_bead":"wrap-x"}}]`,
-				`  *"list --id"*) `+reply+` ;;`))
-			requireServed(t, got, nil, []string{"story-slung"})
+			got, stderr, exit := liveRunCapture(t, liveRunAgent().EffectiveWorkQuery(), liveRunBd(
+				`[{"id":"s1","metadata":{"pilot.sling_bead":"w1"}},{"id":"s2","metadata":{"pilot.sling_bead":"w2"}}]`,
+				`  *"list --id"*) `+reply+` ;;`), nil)
+			if exit != 0 {
+				t.Fatalf("exit = %d: %s", exit, stderr)
+			}
+			requireServed(t, got, nil, []string{"s1", "s2"})
+			requireNotes(t, stderr, "pool-demand: could not read the sling wrappers w1,w2 - kept stories s1,s2")
+		})
+	}
+}
+
+// Failing to read the rows' own run pointers is not "no pointers": the query
+// fails instead of offering every row unchecked.
+func TestEffectiveWorkQueryRoutedQueueFailsWhenRunPointersCannotBeRead(t *testing.T) {
+	requireJQ(t)
+	realJQ, err := exec.LookPath("jq")
+	if err != nil {
+		t.Fatalf("look up jq: %v", err)
+	}
+	for name, program := range map[string]string{
+		"sling pointers":    `unique | join`,
+		"molecule pointers": `@tsv`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			jq := "#!/bin/sh\ncase \"$*\" in *'" + program + "'*) cat >/dev/null; exit 5 ;; esac\nexec '" + realJQ + "' \"$@\"\n"
+			got, stderr, exit := liveRunCapture(t, liveRunAgent().EffectiveWorkQuery(), liveRunBd(
+				`[{"id":"story","metadata":{"molecule_id":"mol-x","pilot.sling_bead":"wrap-x"}}]`,
+				`  *"list --"*) printf '[]' ;;`), map[string]string{"jq": jq})
+			if exit == 0 {
+				t.Fatalf("exit = 0, served %s (stderr %q), want a failed query", got, stderr)
+			}
 		})
 	}
 }
@@ -164,6 +272,20 @@ func TestEffectivePoolDemandQueryDoesNotCountStoryWithLiveRun(t *testing.T) {
 	if got != "1" {
 		t.Fatalf("EffectivePoolDemandQuery() = %q, want 1", got)
 	}
+}
+
+// The count form counts an unverified story and says so.
+func TestEffectivePoolDemandQueryNotesUnreadableLookups(t *testing.T) {
+	agent := liveRunAgent()
+	got, stderr, exit := liveRunCapture(t, agent.EffectivePoolDemandQuery(), liveRunBd(
+		`[{"id":"story-mol","metadata":{"molecule_id":"mol-x"}},{"id":"story-slung","metadata":{"pilot.sling_bead":"wrap-x"}}]`,
+		`  *"list --"*) exit 1 ;;`), nil)
+	if exit != 0 || got != "2" {
+		t.Fatalf("EffectivePoolDemandQuery() = %q exit %d (%s), want 2", got, exit, stderr)
+	}
+	requireNotes(t, stderr,
+		"pool-demand: could not read the sling wrappers wrap-x - kept stories story-slung",
+		"pool-demand: could not read the children of molecule mol-x - story-mol kept")
 }
 
 // Reclaiming a bead does not move created_at, so without this re-rank one bead
