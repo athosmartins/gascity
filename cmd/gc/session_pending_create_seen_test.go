@@ -8,6 +8,7 @@ import (
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/clock"
 	sessionpkg "github.com/gastownhall/gascity/internal/session"
+	"github.com/gastownhall/gascity/internal/session/sessiontest"
 )
 
 // ga-h2y6rsc: a never-started pending create gets its lease from the first tick that
@@ -42,17 +43,14 @@ func slowTickCreate(name string, now time.Time, age time.Duration, extra map[str
 	for k, v := range extra {
 		meta[k] = v
 	}
-	return beads.Bead{ID: "id-" + name, Status: "open", CreatedAt: created, Metadata: meta}
+	return beads.Bead{ID: "id-" + name, Status: "open", Type: sessionBeadType, Labels: []string{sessionBeadLabel}, CreatedAt: created, Metadata: meta}
 }
 
-func lb11Info(b beads.Bead) sessionpkg.Info {
-	return sessionpkg.InfoFromPersistedBead(b)
-}
-
-func lb11Infos(list ...beads.Bead) []sessionpkg.Info {
+func lb11Infos(t *testing.T, list ...beads.Bead) []sessionpkg.Info {
+	t.Helper()
 	infos := make([]sessionpkg.Info, 0, len(list))
 	for _, b := range list {
-		infos = append(infos, lb11Info(b))
+		infos = append(infos, sessiontest.SeedBead(t, b))
 	}
 	return infos
 }
@@ -64,31 +62,31 @@ func TestPendingCreateLease_CountsFromTheFirstTickThatSawIt(t *testing.T) {
 	// to look at it.
 	session := slowTickCreate("gate-reviewer-adhoc-seen-1", clk.Now(), 12*time.Minute, nil)
 
-	if !pendingCreateNeverStartedLeaseExpiredInfo(lb11Info(session), clk) {
+	if !pendingCreateNeverStartedLeaseExpiredInfo(sessiontest.SeedBead(t, session), clk) {
 		t.Fatal("control: with no tick having seen it, a 12 min old create reads as lease-expired (the CreatedAt anchor)")
 	}
 
-	notePendingCreatesSeenByTick("city-a", lb11Infos(session), clk)
+	notePendingCreatesSeenByTick("city-a", lb11Infos(t, session), clk)
 
-	if pendingCreateNeverStartedLeaseExpiredInfo(lb11Info(session), clk) {
+	if pendingCreateNeverStartedLeaseExpiredInfo(sessiontest.SeedBead(t, session), clk) {
 		t.Fatal("a create the previous tick could not have seen reads as lease-expired in the first tick that sees it: the reconciler would roll it back before any start")
 	}
-	if pendingCreateLeaseExpiredForRollbackInfo(lb11Info(session), clk, 0) {
+	if pendingCreateLeaseExpiredForRollbackInfo(sessiontest.SeedBead(t, session), clk, 0) {
 		t.Fatal("pendingCreateLeaseExpiredForRollback is true for a create seen this tick")
 	}
-	if !pendingCreateLeaseActiveInfo(lb11Info(session), clk, 0) {
+	if !pendingCreateLeaseActiveInfo(sessiontest.SeedBead(t, session), clk, 0) {
 		t.Fatal("pendingCreateLeaseActive is false for a create seen this tick (heal / pool-slot sweep would drop it)")
 	}
 
 	clk.Time = clk.Time.Add(pendingCreateNeverStartedTimeout - time.Second)
-	if pendingCreateNeverStartedLeaseExpiredInfo(lb11Info(session), clk) {
+	if pendingCreateNeverStartedLeaseExpiredInfo(sessiontest.SeedBead(t, session), clk) {
 		t.Fatal("lease expired before pendingCreateNeverStartedTimeout counted from the first sighting")
 	}
 	clk.Time = clk.Time.Add(2 * time.Second)
-	if !pendingCreateNeverStartedLeaseExpiredInfo(lb11Info(session), clk) {
+	if !pendingCreateNeverStartedLeaseExpiredInfo(sessiontest.SeedBead(t, session), clk) {
 		t.Fatal("a create no tick managed to start must still expire pendingCreateNeverStartedTimeout after the first sighting, or a dead create holds its alias forever")
 	}
-	if !pendingCreateLeaseExpiredForRollbackInfo(lb11Info(session), clk, 0) {
+	if !pendingCreateLeaseExpiredForRollbackInfo(sessiontest.SeedBead(t, session), clk, 0) {
 		t.Fatal("pendingCreateLeaseExpiredForRollback is false after the lease counted from the first sighting ran out")
 	}
 }
@@ -97,17 +95,17 @@ func TestPendingCreateLease_FirstSightingNeverMovesTheLeaseEarlier(t *testing.T)
 	resetPendingCreateFirstSeen(t)
 	clk := &clock.Fake{Time: time.Date(2026, 12, 7, 17, 28, 0, 0, time.UTC)}
 	session := slowTickCreate("gate-reviewer-adhoc-seen-2", clk.Now(), 20*time.Minute, nil)
-	notePendingCreatesSeenByTick("city-a", lb11Infos(session), clk)
+	notePendingCreatesSeenByTick("city-a", lb11Infos(t, session), clk)
 	// A later stamp (the create was re-stamped after the sighting) still wins.
 	restamped := clk.Now().Add(5 * time.Minute)
 	session.Metadata["pending_create_started_at"] = pendingCreateStartedAtNow(restamped)
 
 	clk.Time = clk.Time.Add(5*time.Minute + pendingCreateNeverStartedTimeout - time.Second)
-	if pendingCreateNeverStartedLeaseExpiredInfo(lb11Info(session), clk) {
+	if pendingCreateNeverStartedLeaseExpiredInfo(sessiontest.SeedBead(t, session), clk) {
 		t.Fatal("lease ignored a pending_create_started_at that is later than the first sighting")
 	}
 	clk.Time = clk.Time.Add(2 * time.Second)
-	if !pendingCreateNeverStartedLeaseExpiredInfo(lb11Info(session), clk) {
+	if !pendingCreateNeverStartedLeaseExpiredInfo(sessiontest.SeedBead(t, session), clk) {
 		t.Fatal("lease did not expire pendingCreateNeverStartedTimeout after the later stamp")
 	}
 }
@@ -121,18 +119,18 @@ func TestPendingCreateLease_OnlyNeverStartedCreatesAreRegistered(t *testing.T) {
 	closed := slowTickCreate("gate-reviewer-adhoc-seen-3d", clk.Now(), 12*time.Minute, nil)
 	closed.Status = "closed"
 
-	notePendingCreatesSeenByTick("city-a", lb11Infos(never, started, noClaim, closed), clk)
+	notePendingCreatesSeenByTick("city-a", lb11Infos(t, never, started, noClaim, closed), clk)
 
-	if _, ok := pendingCreateFirstSeenAt(lb11Info(never)); !ok {
+	if _, ok := pendingCreateFirstSeenAt(sessiontest.SeedBead(t, never)); !ok {
 		t.Error("the never-started create was not registered")
 	}
 	for name, b := range map[string]beads.Bead{"started": started, "no claim": noClaim, "closed": closed} {
-		if _, ok := pendingCreateFirstSeenAt(lb11Info(b)); ok {
+		if _, ok := pendingCreateFirstSeenAt(sessiontest.SeedBead(t, b)); ok {
 			t.Errorf("%s session was registered, but the lease only applies to never-started pending creates", name)
 		}
 	}
 	// A started create keeps the attempt-stale rule, untouched by the table.
-	if pendingCreateNeverStartedLeaseExpiredInfo(lb11Info(started), clk) {
+	if pendingCreateNeverStartedLeaseExpiredInfo(sessiontest.SeedBead(t, started), clk) {
 		t.Error("a create with last_woke_at must never read as never-started-expired")
 	}
 }
@@ -142,20 +140,20 @@ func TestPendingCreateLease_ForgetsCreatesThatStartedOrWentAway(t *testing.T) {
 	clk := &clock.Fake{Time: time.Date(2026, 12, 7, 17, 28, 0, 0, time.UTC)}
 	a := slowTickCreate("gate-reviewer-adhoc-seen-4a", clk.Now(), time.Minute, nil)
 	b := slowTickCreate("gate-reviewer-adhoc-seen-4b", clk.Now(), time.Minute, nil)
-	notePendingCreatesSeenByTick("city-a", lb11Infos(a, b), clk)
+	notePendingCreatesSeenByTick("city-a", lb11Infos(t, a, b), clk)
 
 	// Next tick: a started (last_woke_at set), b is gone from the snapshot.
 	a.Metadata["last_woke_at"] = "2026-12-07T17:29:00Z"
 	other := slowTickCreate("gate-reviewer-adhoc-seen-4c", clk.Now(), time.Minute, nil)
-	notePendingCreatesSeenByTick("city-a", lb11Infos(a, other), clk)
+	notePendingCreatesSeenByTick("city-a", lb11Infos(t, a, other), clk)
 
-	if _, ok := pendingCreateFirstSeenAt(lb11Info(a)); ok {
+	if _, ok := pendingCreateFirstSeenAt(sessiontest.SeedBead(t, a)); ok {
 		t.Error("a create that started is still registered")
 	}
-	if _, ok := pendingCreateFirstSeenAt(lb11Info(b)); ok {
+	if _, ok := pendingCreateFirstSeenAt(sessiontest.SeedBead(t, b)); ok {
 		t.Error("a create that left the snapshot is still registered")
 	}
-	if _, ok := pendingCreateFirstSeenAt(lb11Info(other)); !ok {
+	if _, ok := pendingCreateFirstSeenAt(sessiontest.SeedBead(t, other)); !ok {
 		t.Error("a create that appeared in the second tick was not registered")
 	}
 }
@@ -164,16 +162,16 @@ func TestPendingCreateLease_FirstSightingIsKeptAcrossTicks(t *testing.T) {
 	resetPendingCreateFirstSeen(t)
 	clk := &clock.Fake{Time: time.Date(2026, 12, 7, 17, 28, 0, 0, time.UTC)}
 	session := slowTickCreate("gate-reviewer-adhoc-seen-5", clk.Now(), 12*time.Minute, nil)
-	notePendingCreatesSeenByTick("city-a", lb11Infos(session), clk)
-	first, _ := pendingCreateFirstSeenAt(lb11Info(session))
+	notePendingCreatesSeenByTick("city-a", lb11Infos(t, session), clk)
+	first, _ := pendingCreateFirstSeenAt(sessiontest.SeedBead(t, session))
 
 	clk.Time = clk.Time.Add(11 * time.Minute) // a later tick looks at it again
-	notePendingCreatesSeenByTick("city-a", lb11Infos(session), clk)
+	notePendingCreatesSeenByTick("city-a", lb11Infos(t, session), clk)
 
-	if got, _ := pendingCreateFirstSeenAt(lb11Info(session)); !got.Equal(first) {
+	if got, _ := pendingCreateFirstSeenAt(sessiontest.SeedBead(t, session)); !got.Equal(first) {
 		t.Fatalf("first sighting moved from %v to %v on a later tick: the lease would never expire", first, got)
 	}
-	if !pendingCreateNeverStartedLeaseExpiredInfo(lb11Info(session), clk) {
+	if !pendingCreateNeverStartedLeaseExpiredInfo(sessiontest.SeedBead(t, session), clk) {
 		t.Fatal("a create seen 11 min ago and still never started must read as lease-expired")
 	}
 }
@@ -183,11 +181,11 @@ func TestPendingCreateLease_EmptySnapshotChangesNothing(t *testing.T) {
 	resetPendingCreateFirstSeen(t)
 	clk := &clock.Fake{Time: time.Date(2026, 12, 7, 17, 28, 0, 0, time.UTC)}
 	session := slowTickCreate("gate-reviewer-adhoc-seen-6", clk.Now(), 12*time.Minute, nil)
-	notePendingCreatesSeenByTick("city-a", lb11Infos(session), clk)
+	notePendingCreatesSeenByTick("city-a", lb11Infos(t, session), clk)
 
 	notePendingCreatesSeenByTick("city-a", nil, clk)
 
-	if _, ok := pendingCreateFirstSeenAt(lb11Info(session)); !ok {
+	if _, ok := pendingCreateFirstSeenAt(sessiontest.SeedBead(t, session)); !ok {
 		t.Fatal("an empty snapshot dropped the table: every pending create would fall back to the earlier CreatedAt anchor")
 	}
 }
@@ -223,7 +221,7 @@ func TestCityRuntimeLoadSessionBeadSnapshot_RegistersPendingCreates(t *testing.T
 	if err != nil {
 		t.Fatalf("Get: %v", err)
 	}
-	if _, ok := pendingCreateFirstSeenAt(lb11Info(got)); !ok {
+	if _, ok := pendingCreateFirstSeenAt(sessiontest.SeedBead(t, got)); !ok {
 		t.Fatal("loading the controller's session snapshot did not register the never-started pending create")
 	}
 }
@@ -233,14 +231,14 @@ func TestCityRuntimeLoadSessionBeadSnapshot_FailedLoadKeepsTable(t *testing.T) {
 	resetPendingCreateFirstSeen(t)
 	clk := &clock.Fake{Time: time.Date(2026, 12, 7, 17, 28, 0, 0, time.UTC)}
 	session := slowTickCreate("gate-reviewer-adhoc-seen-8", clk.Now(), 12*time.Minute, nil)
-	notePendingCreatesSeenByTick("city-a", lb11Infos(session), clk)
+	notePendingCreatesSeenByTick("city-a", lb11Infos(t, session), clk)
 	cr := &CityRuntime{standaloneCityStore: sessionSnapshotListFailStore{Store: beads.NewMemStore()}, stderr: io.Discard, stdout: io.Discard}
 
 	if snapshot := cr.loadSessionBeadSnapshot(); snapshot != nil {
 		t.Fatalf("snapshot = %v, want nil when the session list fails", snapshot)
 	}
 
-	if _, ok := pendingCreateFirstSeenAt(lb11Info(session)); !ok {
+	if _, ok := pendingCreateFirstSeenAt(sessiontest.SeedBead(t, session)); !ok {
 		t.Fatal("a failed snapshot load cleared the first-sighting table")
 	}
 }
@@ -253,19 +251,19 @@ func TestPendingCreateLease_OtherCitySnapshotKeepsThisCitysSighting(t *testing.T
 	clk := &clock.Fake{Time: time.Date(2026, 12, 7, 17, 28, 0, 0, time.UTC)}
 	a := slowTickCreate("gate-reviewer-adhoc-city-a", clk.Now(), 12*time.Minute, nil)
 	b := slowTickCreate("gate-reviewer-adhoc-city-b", clk.Now(), 12*time.Minute, nil)
-	notePendingCreatesSeenByTick("city-a", lb11Infos(a), clk)
-	first, _ := pendingCreateFirstSeenAt(lb11Info(a))
+	notePendingCreatesSeenByTick("city-a", lb11Infos(t, a), clk)
+	first, _ := pendingCreateFirstSeenAt(sessiontest.SeedBead(t, a))
 
 	for range 3 {
 		clk.Time = clk.Time.Add(4 * time.Minute)
-		notePendingCreatesSeenByTick("city-b", lb11Infos(b), clk)
-		notePendingCreatesSeenByTick("city-a", lb11Infos(a), clk)
+		notePendingCreatesSeenByTick("city-b", lb11Infos(t, b), clk)
+		notePendingCreatesSeenByTick("city-a", lb11Infos(t, a), clk)
 	}
 
-	if got, ok := pendingCreateFirstSeenAt(lb11Info(a)); !ok || !got.Equal(first) {
+	if got, ok := pendingCreateFirstSeenAt(sessiontest.SeedBead(t, a)); !ok || !got.Equal(first) {
 		t.Fatalf("city-a sighting = %v (%v), want the first one %v", got, ok, first)
 	}
-	if !pendingCreateNeverStartedLeaseExpiredInfo(lb11Info(a), clk) {
+	if !pendingCreateNeverStartedLeaseExpiredInfo(sessiontest.SeedBead(t, a), clk) {
 		t.Fatal("city-a create seen 12 min ago never expired: the other city's snapshot restarted its lease")
 	}
 }

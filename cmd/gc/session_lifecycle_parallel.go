@@ -2191,8 +2191,16 @@ func startPreparedStartCandidate(
 		}
 		if running {
 			if alive {
-				if shouldRollbackPendingCreateInfo(item.candidate.info) && !runningSessionMatchesPendingCreateInfo(item.candidate.info, name, sp) {
-					return false, fmt.Errorf("%w: session %q", runtime.ErrSessionExists, name)
+				if shouldRollbackPendingCreateInfo(item.candidate.info) {
+					matched, unreadable := pendingCreateRuntimeIdentityInfo(item.candidate.info, name, sp)
+					if unreadable {
+						// Not knowing whose runtime this is must not roll the create
+						// back: ErrRuntimeUnavailable keeps the claim for a later tick.
+						return false, fmt.Errorf("%w: reading the identity of session %q", runtime.ErrRuntimeUnavailable, name)
+					}
+					if !matched {
+						return false, fmt.Errorf("%w: session %q", runtime.ErrSessionExists, name)
+					}
 				}
 				// Warm reuse: the slot is already up, so cold Start's startup nudge
 				// never fires. If on-demand work was bound to it since it last Started
@@ -2926,46 +2934,81 @@ func shouldRollbackPendingCreateInfo(i sessionpkg.Info) bool {
 	return i.PendingCreateClaim
 }
 
-// runningSessionMatchesPendingCreateInfo is the form the start-execution decision
-// paths use (runPreparedStartCandidate, startPreparedStartCandidate,
-// commitAsyncStartResultWithContext, stopStaleAsyncStartRuntime). The session
-// reads are the id (Info.ID), instance_token (Info.InstanceToken) and generation
-// (Info.Generation); the provider probes and session name are the runtime edge. It
-// is the sole form (the raw sibling was deleted in WI-6 R4).
+// identityReadRetryDelay bounds the single retry of a blank identity read: short
+// enough for a reconciler tick, long enough to ride out a momentary tmux hiccup.
+const identityReadRetryDelay = 150 * time.Millisecond
+
+// runningSessionMatchesPendingCreateInfo reports whether the live runtime named
+// sessionName belongs to info. It is the form the start-execution decision paths
+// use; pendingCreateRuntimeIdentityInfo is the same read for callers that must
+// also tell "could not read" apart from "not ours".
 func runningSessionMatchesPendingCreateInfo(info sessionpkg.Info, sessionName string, sp runtime.Provider) bool {
+	matched, _ := pendingCreateRuntimeIdentityInfo(info, sessionName, sp)
+	return matched
+}
+
+// pendingCreateRuntimeIdentityInfo compares the runtime's GC_SESSION_ID and
+// GC_INSTANCE_TOKEN (and, on a token mismatch, GC_RUNTIME_EPOCH) with info.
+//
+// A read in which neither identity key produced a value is read once more
+// (ga-s9sk5): a momentary tmux failure must not close the bead of a session that
+// is alive. unreadable reports that the second read was blank too AND the
+// provider said it could not read (runtime.ErrRuntimeUnavailable): the caller
+// does not know whose runtime this is. A blank answer without that error stays
+// matched=false, unreadable=false, so a foreign runtime is still rolled back.
+func pendingCreateRuntimeIdentityInfo(info sessionpkg.Info, sessionName string, sp runtime.Provider) (matched, unreadable bool) {
 	if sp == nil {
-		return false
+		return false, false
 	}
+	matched, blank, _ := readPendingCreateRuntimeIdentity(info, sessionName, sp)
+	if !blank {
+		return matched, false
+	}
+	time.Sleep(identityReadRetryDelay)
+	matched, blank, readFailed := readPendingCreateRuntimeIdentity(info, sessionName, sp)
+	return matched, blank && readFailed
+}
+
+// readPendingCreateRuntimeIdentity is one read-and-compare pass. blank reports
+// that neither GC_SESSION_ID nor GC_INSTANCE_TOKEN produced a value; readFailed
+// that at least one of them failed with runtime.ErrRuntimeUnavailable.
+func readPendingCreateRuntimeIdentity(info sessionpkg.Info, sessionName string, sp runtime.Provider) (matched, blank, readFailed bool) {
 	liveID := ""
+	// vazio → no ID signal; falhou/ilegível → no ID signal, readFailed set when the provider could not read
 	if value, err := sp.GetMeta(sessionName, "GC_SESSION_ID"); err == nil {
 		liveID = strings.TrimSpace(value)
 		if liveID != "" && liveID != info.ID {
-			return false
+			return false, false, false
 		}
+	} else if errors.Is(err, runtime.ErrRuntimeUnavailable) {
+		readFailed = true
 	}
 	expectedToken := strings.TrimSpace(info.InstanceToken)
 	liveToken := ""
+	// vazio → no token signal; falhou/ilegível → no token signal, readFailed set when the provider could not read
 	if value, err := sp.GetMeta(sessionName, "GC_INSTANCE_TOKEN"); err == nil {
-		liveToken = value
-		liveToken = strings.TrimSpace(liveToken)
+		liveToken = strings.TrimSpace(value)
 		if liveToken != "" && liveToken != expectedToken {
+			// vazio → epoch not compared; falhou/ilegível → epoch not compared, the token mismatch decides below
 			liveGeneration, _ := sp.GetMeta(sessionName, "GC_RUNTIME_EPOCH")
 			expectedGeneration := strings.TrimSpace(info.Generation)
 			if strings.TrimSpace(liveGeneration) != "" && expectedGeneration != "" && strings.TrimSpace(liveGeneration) != expectedGeneration {
-				return false
+				return false, false, false
 			}
 			if liveID == "" {
-				return false
+				return false, false, false
 			}
 		}
+	} else if errors.Is(err, runtime.ErrRuntimeUnavailable) {
+		readFailed = true
 	}
 	if liveID != "" {
-		return liveID == info.ID
+		return liveID == info.ID, false, false
 	}
-	if expectedToken == "" {
-		return false
+	if liveToken == "" {
+		return false, true, readFailed
 	}
-	return expectedToken != "" && liveToken == expectedToken
+	return expectedToken != "" && liveToken == expectedToken, false, false
 }
 
 // rollbackPendingCreateClears is the pending-create rollback: the failed-create
