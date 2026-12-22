@@ -121,6 +121,7 @@ var excludedFromCore = map[string]string{
 	"ProcessNames":           "liveness-check hint",
 	"EmitsPermissionWarning": "startup dialog hint",
 	"Nudge":                  "post-ready typed text",
+	"FreshStartNudge":        "post-ready typed text for the stale-key retry",
 	"SessionLive":            "the LIVE axis — re-applied without restart (LiveFingerprint, not Core)",
 	"PackOverlayDirs":        "additive pack file staging, not hashed",
 	"PromptSuffix":           "volatile beacon text, deliberately excluded",

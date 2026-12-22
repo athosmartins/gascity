@@ -1183,15 +1183,22 @@ func buildPreparedStartWithWorkDirResolver(
 			return nil, candidate.info, err
 		}
 	}
+	// commandKeyed records that the session_key changed the command. On a restart
+	// that means it resumes; a provider or transport with no resume leaves the
+	// command as it was and starts a new conversation.
+	commandKeyed := false
 	if sk := candidate.info.SessionKey; sk != "" && tp.ResolvedProvider != nil && !tp.IsACP {
-		agentCfg.Command = resolveSessionCommand(agentCfg.Command, sk, parentSID, tp.ResolvedProvider, firstStart, forceFresh)
+		launch := resolveSessionCommand(agentCfg.Command, sk, parentSID, tp.ResolvedProvider, firstStart, forceFresh)
+		commandKeyed = launch != agentCfg.Command
+		agentCfg.Command = launch
 	}
 	hasResumeKey := strings.TrimSpace(candidate.info.SessionKey) != ""
 	// S19 priming confirmation (write-only in Stage 2): a marker is stamped only
 	// when the pure delivery decision holds AND this incarnation is a fresh
-	// launch — the exact complement of the resume override below, which swaps in
-	// restartPromptNudge and delivers nothing. Reading the env marker instead
-	// would mis-stamp every resume (it is re-set to "1" for hook consumption).
+	// launch — the exact complement of the restart override below, which stamps no
+	// marker (also when it sends the whole prompt because nothing resumes).
+	// Reading the env marker instead would mis-stamp every resume (it is re-set
+	// to "1" for hook consumption).
 	promptDelivered := delivery.Delivered && (firstStart || forceFresh || !hasResumeKey)
 	// prompt_hash is the sha256 of the rendered startup TEMPLATE prompt (tp.Prompt)
 	// only, computed here BEFORE the one-shot initial_message is appended to the
@@ -1203,7 +1210,13 @@ func buildPreparedStartWithWorkDirResolver(
 	if !firstStart && !forceFresh && hasResumeKey {
 		agentCfg.PromptSuffix = ""
 		agentCfg.PromptFlag = ""
-		agentCfg.Nudge = restartPromptNudge(tp.Prompt, tp.Hints.Nudge)
+		agentCfg.Nudge = startupPromptNudge(tp.Prompt, tp.Hints.Nudge)
+		if commandKeyed {
+			// Only a resumed conversation already holds the prompt. If the resume
+			// dies, the retry is a new one and swaps the whole prompt back in.
+			agentCfg.FreshStartNudge = agentCfg.Nudge
+			agentCfg.Nudge = restartPromptNudge(tp.Prompt, tp.Hints.Nudge)
+		}
 		if agentCfg.Env != nil {
 			delete(agentCfg.Env, startupPromptDeliveredEnv)
 		}
@@ -1815,13 +1828,18 @@ const resumeFullPromptEnv = "GC_RESUME_FULL_PROMPT"
 const resumeNotice = "[gascity] Sessão retomada na mesma conversa depois de um reinício. " +
 	"O prompt de partida já está no início desta conversa e NÃO foi reenviado; rode `gc prime` se precisar reler a doutrina atual."
 
-func restartPromptNudge(prompt, nudge string) string {
+// startupPromptNudge puts the startup prompt, when there is one, ahead of nudge.
+func startupPromptNudge(prompt, nudge string) string {
 	if strings.TrimSpace(prompt) == "" {
 		return nudge
 	}
+	return prependStartupPromptToNudge(prompt, nudge)
+}
+
+func restartPromptNudge(prompt, nudge string) string {
 	// vazio → short notice; falhou/ilegível → unset env reads as vazio, short notice
-	if os.Getenv(resumeFullPromptEnv) == "1" {
-		return prependStartupPromptToNudge(prompt, nudge)
+	if strings.TrimSpace(prompt) == "" || os.Getenv(resumeFullPromptEnv) == "1" {
+		return startupPromptNudge(prompt, nudge)
 	}
 	return prependStartupPromptToNudge(resumeNotice, nudge)
 }
