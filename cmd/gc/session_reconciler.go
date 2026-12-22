@@ -28,9 +28,11 @@ import (
 	"github.com/gastownhall/gascity/internal/clock"
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/events"
+	"github.com/gastownhall/gascity/internal/fsys"
 	"github.com/gastownhall/gascity/internal/runtime"
 	sessionpkg "github.com/gastownhall/gascity/internal/session"
 	"github.com/gastownhall/gascity/internal/storeref"
+	"github.com/gastownhall/gascity/internal/suspensionstate"
 	"github.com/gastownhall/gascity/internal/telemetry"
 )
 
@@ -2443,11 +2445,17 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 						reason = "suspended"
 					}
 					// ga-esorlre.6: a pinned session that missed desired state (for
-					// example, its template failed to resolve) keeps its runtime.
+					// example, its template failed to resolve) keeps its runtime,
+					// unless a sleep intent (`gc session suspend` among them) asks
+					// for it to stop.
 					//
 					// vazio → not pinned or suspended, drained as before; falhou →
-					// see pinWakesSession.
-					if pinWakesSession(cfg, cityPath, infoByID[id]) {
+					// the suspension state is unreadable: not drained this tick.
+					pinWakes, pinErr := pinWakesSession(cfg, cityPath, infoByID[id])
+					if pinErr != nil {
+						fmt.Fprintf(stderr, "session reconciler: reading suspension state for pinned %s: %v\n", name, pinErr) //nolint:errcheck
+					}
+					if (pinWakes || pinErr != nil) && infoByID[id].SleepIntent == "" {
 						if trace != nil {
 							template := normalizedSessionTemplateInfo(infoPostHeal, cfg)
 							if template == "" {
@@ -3356,7 +3364,14 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 		driftRestartedInPlace := false
 		// Config drift: if alive and config changed, drain for restart.
 		// Live-only drift: re-apply session_live without restart.
-		if alive {
+		//
+		// A guard that holds the drift off for as long as the session lives
+		// (interactive crew, pin) leaves this block with `break configDrift`,
+		// not `continue`: the session still goes through the timers and the
+		// wake/drain pass below, which is what stops it on `gc session suspend`.
+	configDrift:
+		switch {
+		case alive:
 			template := tp.TemplateName
 			if template == "" {
 				template = normalizedSessionTemplateInfo(infoByID[id], cfg)
@@ -3456,7 +3471,7 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 									"drain_canceled": drainCancelled,
 								}))
 							}
-							continue
+							break configDrift
 						}
 						if recentlyDeferredSessionAttachedConfigDrift(infoByID[id], clk, driftKey) {
 							if trace != nil {
@@ -3570,6 +3585,11 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 										"active_reason": activeReason,
 									}))
 								}
+								// The pin, unlike the other reasons, does not
+								// pass on its own.
+								if activeReason == "pinned" {
+									break configDrift
+								}
 								continue
 							}
 							// An always-on named session is never restarted or
@@ -3654,7 +3674,7 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 										"drain_canceled": drainCancelled,
 									}))
 								}
-								continue
+								break configDrift
 							}
 							// Defer ordinary-session config-drift drain while a
 							// user is attached. Named-session config drift is
@@ -3972,8 +3992,8 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 					// respawn it this same tick (council finding 2). applyOptimistic writes
 					// through the front door (error discarded, matching the former
 					// `_ = ApplyPatch`) and always folds locally. Base is coherent (the
-					// aggregating refresh @~2692 synced it and the intervening drift blocks
-					// `continue`). Wake fairness reads the captured Info twin
+					// aggregating refresh @~2692 synced it; the intervening drift blocks
+					// either `continue` or, for a held drift, change no field of it). Wake fairness reads the captured Info twin
 					// (wakeFairnessTime → Info.LastWokeAt), which this fold keeps coherent
 					// with SleepPatch's cleared last_woke_at. The former raw session.Metadata
 					// coupling mirror is gone (WI-6 R4): its only consumer was the
@@ -6196,14 +6216,23 @@ func pinKeepsSession(cfg *config.City, info sessionpkg.Info) bool {
 // session: pinKeepsSession, and neither the city, the agent nor its rig is
 // suspended.
 //
-// vazio → not kept by a pin: false; falhou/ilegível → an unreadable suspension
-// state file reads as no runtime override, so the configured suspension applies.
-func pinWakesSession(cfg *config.City, cityPath string, info sessionpkg.Info) bool {
+// vazio → not kept by a pin, or no suspension state file (the configured
+// suspension applies): a nil error; falhou/ilegível → false and the read error.
+// The caller must then neither wake nor stop the session.
+func pinWakesSession(cfg *config.City, cityPath string, info sessionpkg.Info) (bool, error) {
 	if !pinKeepsSession(cfg, info) {
-		return false
+		return false, nil
+	}
+	var state suspensionstate.State
+	if cityPath != "" {
+		loaded, err := suspensionstate.Load(fsys.OSFS{}, cityPath)
+		if err != nil {
+			return false, err
+		}
+		state = loaded
 	}
 	agent := findAgentByTemplate(cfg, resolvedSessionTemplateInfo(info, cfg))
-	return !isAgentEffectivelySuspendedWith(cfg, cityPath, agent, loadSuspensionStateBestEffort(cityPath))
+	return !isAgentEffectivelySuspendedWith(cfg, cityPath, agent, state), nil
 }
 
 // shouldDeferNamedSessionConfigDrift threads typed session.Info end to end
