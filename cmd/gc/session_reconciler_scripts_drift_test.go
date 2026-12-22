@@ -79,22 +79,30 @@ func requireConfigDriftDrain(t *testing.T, env *reconcilerTestEnv, id string) {
 }
 
 // Past the async-start window, a fresh-wake session whose only drift is the
-// staged scripts tree is not drained: that copy is inert for it.
+// staged scripts tree is not drained: that copy is inert for it. Its baseline
+// is left alone: accepting in place is for resume-wake sessions only.
 func TestReconcileSessionBeads_ConfigDriftScriptsOnlyDeferredForFreshWake(t *testing.T) {
 	past := asyncStartDriftExemptionTimeout + time.Minute
 	for _, tc := range []struct {
 		name   string
+		agent  config.Agent
 		state  string
 		stamps map[string]time.Duration
 	}{
-		{"committed", "active", map[string]time.Duration{"creation_complete_at": past}},
-		{"stuck creating", "creating", map[string]time.Duration{"pending_create_started_at": past}},
+		{"committed", scriptsDriftFreshWorker, "active", map[string]time.Duration{"creation_complete_at": past}},
+		{"stuck creating", scriptsDriftFreshWorker, "creating", map[string]time.Duration{"pending_create_started_at": past}},
+		{"idle, no start stamp", scriptsDriftFreshWorker, "active", nil},
+		{"gate-reviewer without wake_mode", config.Agent{Name: gateReviewerTemplateName}, "active", nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			env, session, _ := setupScriptsDrift(t, scriptsDriftFreshWorker, "", tc.state, tc.stamps)
+			env, session, _ := setupScriptsDrift(t, tc.agent, "", tc.state, tc.stamps)
+			before := env.sessionInfo(session.ID).StartedConfigHash
 			env.reconcile([]beads.Bead{session})
 			if ds := env.dt.get(session.ID); ds != nil {
 				t.Fatalf("scripts-only drift must not drain a fresh-wake session, got drain=%+v stderr=%s", ds, env.stderr.String())
+			}
+			if got := env.sessionInfo(session.ID).StartedConfigHash; got != before {
+				t.Errorf("started_config_hash = %q, want unchanged %q", got, before)
 			}
 		})
 	}
@@ -158,6 +166,18 @@ func TestReconcileSessionBeads_ConfigDriftStillDrainsResumeWakeBeyondScriptsOnly
 			requireConfigDriftDrain(t, env, session.ID)
 		})
 	}
+}
+
+// An entry added to or removed from CopyFiles is not a scripts-only drift.
+func TestReconcileSessionBeads_ConfigDriftStillDrainsResumeWakeOnStructuralCopyChange(t *testing.T) {
+	env, session, _ := setupScriptsDrift(t, scriptsDriftResumeCrew, "", "active", nil)
+	tp := env.desiredState["scripts-drift-1"]
+	tp.Hints.CopyFiles = append(tp.Hints.CopyFiles, runtime.CopyEntry{Src: "/city/extra", RelDst: "extra"})
+	env.desiredState["scripts-drift-1"] = tp
+
+	env.reconcile([]beads.Bead{session})
+
+	requireConfigDriftDrain(t, env, session.ID)
 }
 
 type rebaselineErrStore struct{ beads.Store }
