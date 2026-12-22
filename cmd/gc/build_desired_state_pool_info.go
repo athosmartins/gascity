@@ -214,8 +214,8 @@ func reusablePoolSessionInfo(bp *agentBuildParams, cfgAgent *config.Agent, templ
 	if strings.TrimSpace(info.MetadataState) == string(session.StateDraining) {
 		return false
 	}
-	// A pinned asleep session stays alive whatever the demand, so demand lands on
-	// it instead of on a sibling.
+	// A pinned session is woken whatever the demand, so demand lands on it
+	// instead of on a sibling.
 	//
 	// vazio → not pinned, asleep is skipped as below; falhou/ilegível → see
 	// pinKeepsSession: skipped as below.
