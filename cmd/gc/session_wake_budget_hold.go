@@ -9,7 +9,7 @@ import (
 	sessionpkg "github.com/gastownhall/gascity/internal/session"
 )
 
-// wakeBudgetDeferralHold is how long a deferred_by_wake_budget verdict keeps a
+// wakeBudgetDeferralHold is how long a start-budget deferral keeps a
 // never-started pending create from being rolled back as "lease expired and no
 // live runtime".
 //
@@ -68,9 +68,9 @@ func markWakeBudgetDeferred(i sessionpkg.Info, clk clock.Clock) {
 	wakeBudgetDeferrals.at[key] = now
 }
 
-// wakeBudgetHoldsPendingCreate reports whether i is a never-started pending
-// create that the wake budget deferred within wakeBudgetDeferralHold, i.e. one
-// that is waiting its turn rather than dead.
+// wakeBudgetHoldsPendingCreate reports whether i, not yet woken, was deferred by
+// the start budget within wakeBudgetDeferralHold, i.e. it is waiting its turn
+// rather than dead. The caller checks the pending-create claim.
 func wakeBudgetHoldsPendingCreate(i sessionpkg.Info, clk clock.Clock) bool {
 	if strings.TrimSpace(i.LastWokeAt) != "" {
 		return false
