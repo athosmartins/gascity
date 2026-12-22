@@ -8489,7 +8489,133 @@ func TestPrepareStartCandidate_ResumedSessionGetsTheShortNoticeAndStillMarksTheP
 	if !strings.Contains(prepared.cfg.Nudge, resumeNotice) {
 		t.Fatalf("Nudge = %q, want it to carry the resume notice", prepared.cfg.Nudge)
 	}
+	if !strings.Contains(prepared.cfg.FreshStartNudge, "long doctrine") {
+		t.Fatalf("FreshStartNudge = %q, want the whole prompt for a resume that is retried as a new conversation", prepared.cfg.FreshStartNudge)
+	}
 	if prepared.cfg.Env[startupPromptDeliveredEnv] != "1" {
 		t.Fatalf("%s = %q, want 1: the prompt IS in the resumed conversation, `gc prime` must not print it again", startupPromptDeliveredEnv, prepared.cfg.Env[startupPromptDeliveredEnv])
+	}
+}
+
+// A stored session_key does not make a launch a resume: when the command resumes
+// nothing, the conversation is new and needs the prompt, not the notice.
+func TestPrepareStartCandidate_LaunchThatDoesNotResumeKeepsTheWholePrompt(t *testing.T) {
+	t.Setenv(resumeFullPromptEnv, "")
+	for name, tc := range map[string]struct {
+		acp      bool
+		provider config.ResolvedProvider
+	}{
+		"provider without resume support": {provider: config.ResolvedProvider{Name: "custom", PromptMode: "arg"}},
+		"acp transport":                   {acp: true, provider: config.ResolvedProvider{Name: "claude", PromptMode: "arg", ResumeFlag: "--resume"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			store := beads.NewMemStore()
+			session, err := store.Create(beads.Bead{
+				Title:  "worker",
+				Type:   sessionBeadType,
+				Labels: []string{sessionBeadLabel},
+				Metadata: map[string]string{
+					"template":            "worker",
+					"session_name":        "worker",
+					"started_config_hash": "previous-start",
+					"session_key":         "0a1b2c3d-0000-4000-8000-000000000002",
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			prepared, err := prepareStartCandidate(startCandidate{
+				info: sessiontest.SeedBead(t, session),
+				tp: TemplateParams{
+					TemplateName:     "worker",
+					SessionName:      "worker",
+					Command:          "agent",
+					Prompt:           "startup doctrine",
+					IsACP:            tc.acp,
+					ResolvedProvider: &tc.provider,
+				},
+			}, &config.City{}, store, &clock.Fake{Time: time.Date(2026, 11, 13, 3, 0, 0, 0, time.UTC)})
+			if err != nil {
+				t.Fatalf("prepareStartCandidate: %v", err)
+			}
+			if !strings.Contains(prepared.cfg.Nudge, "startup doctrine") || strings.Contains(prepared.cfg.Nudge, resumeNotice) {
+				t.Fatalf("Nudge = %q, want the startup prompt and no resume notice", prepared.cfg.Nudge)
+			}
+		})
+	}
+}
+
+type diesOnResumeProvider struct {
+	*runtime.Fake
+	starts []runtime.Config
+}
+
+func (p *diesOnResumeProvider) Start(ctx context.Context, name string, cfg runtime.Config) error {
+	p.starts = append(p.starts, cfg)
+	if len(p.starts) == 1 {
+		return fmt.Errorf("%w: session %q", runtime.ErrSessionDiedDuringStartup, name)
+	}
+	return p.Fake.Start(ctx, name, cfg)
+}
+
+func TestExecutePlannedStarts_ResumeThatDiesRetriesWithTheStartupPrompt(t *testing.T) {
+	t.Setenv(resumeFullPromptEnv, "")
+	store := beads.NewMemStore()
+	const key = "0a1b2c3d-0000-4000-8000-000000000003"
+	session, err := store.Create(beads.Bead{
+		Title:  "worker",
+		Type:   sessionBeadType,
+		Labels: []string{sessionBeadLabel},
+		Metadata: map[string]string{
+			"template":            "worker",
+			"session_name":        "worker",
+			"state":               "asleep",
+			"started_config_hash": "previous-start",
+			"session_key":         key,
+			"resume_flag":         "--resume",
+			"session_id_flag":     "--session-id",
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sp := &diesOnResumeProvider{Fake: runtime.NewFake()}
+	cfg := &config.City{Agents: []config.Agent{{Name: "worker"}}}
+	tp := TemplateParams{
+		TemplateName: "worker",
+		SessionName:  "worker",
+		Command:      "claude",
+		Prompt:       "startup doctrine",
+		ResolvedProvider: &config.ResolvedProvider{
+			Name:          "claude",
+			PromptMode:    "arg",
+			ResumeFlag:    "--resume",
+			ResumeStyle:   "flag",
+			SessionIDFlag: "--session-id",
+		},
+	}
+
+	executePlannedStarts(
+		context.Background(),
+		[]startCandidate{{info: sessiontest.SeedBead(t, session), tp: tp}},
+		cfg, map[string]TemplateParams{"worker": tp}, sp, store, "test-city",
+		&clock.Fake{Time: time.Date(2026, 11, 13, 3, 0, 0, 0, time.UTC)}, events.Discard,
+		5*time.Second, ioDiscard{}, ioDiscard{},
+		withStartStabilityWaiter(immediateStartStabilityWaiter),
+		withSessionStaleKeyDetectionWaiter(immediateSessionStaleKeyDetectionWaiter),
+	)
+
+	if len(sp.starts) != 2 {
+		t.Fatalf("starts = %d, want the resume and one fresh retry", len(sp.starts))
+	}
+	if !strings.Contains(sp.starts[0].Command, "--resume "+key) {
+		t.Fatalf("first Command = %q, want a resume", sp.starts[0].Command)
+	}
+	retry := sp.starts[1]
+	if strings.Contains(retry.Command, key) {
+		t.Fatalf("retry Command = %q, want a new conversation", retry.Command)
+	}
+	if !strings.Contains(retry.Nudge, "startup doctrine") || strings.Contains(retry.Nudge, resumeNotice) {
+		t.Fatalf("retry Nudge = %q, want the startup prompt and no resume notice", retry.Nudge)
 	}
 }

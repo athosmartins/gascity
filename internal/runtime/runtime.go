@@ -751,6 +751,12 @@ type Config struct {
 	// Used for CLI agents that don't accept command-line prompts.
 	Nudge string
 
+	// FreshStartNudge replaces Nudge when a launch that resumes a conversation
+	// dies and is retried as a new one (internal/session's stale-key retry). Set
+	// it when Nudge assumes the conversation already holds the startup prompt.
+	// Empty keeps Nudge.
+	FreshStartNudge string
+
 	// PreStart is a list of shell commands run before session creation,
 	// on the target filesystem. Used for directory/worktree preparation.
 	// Failures abort startup so agents never launch into an unprepared workDir.

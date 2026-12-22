@@ -358,6 +358,11 @@ func (m *Manager) retryFreshStartAfterStaleKey(
 		return false, err
 	}
 	cfg.Command = freshCmd
+	// The retry starts a new conversation: a nudge written for a resumed one
+	// must not reach it. An unset FreshStartNudge keeps the caller's Nudge.
+	if cfg.FreshStartNudge != "" {
+		cfg.Nudge = cfg.FreshStartNudge
+	}
 	// Refuse the fresh start if a prior escaped process for this session could
 	// not be confirmed dead: a survivor would race this replacement for the
 	// same work bead. This path reuses the existing bead ID, so there is no
