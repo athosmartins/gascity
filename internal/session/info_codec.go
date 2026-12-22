@@ -169,6 +169,7 @@ var infoKeyCodec = []infoKeySpec{
 	{"churn_count", func(i *Info, v string) { i.ChurnCount = v }},
 	{"wake_mode", func(i *Info, v string) { i.WakeMode = v }},
 	{"drain_at", func(i *Info, v string) { i.DrainAt = v }},
+	{DrainAckControllerReasonKey, func(i *Info, v string) { i.DrainAckControllerReason = v }},
 	{"sleep_intent", func(i *Info, v string) { i.SleepIntent = v }},
 	{"instance_token", func(i *Info, v string) { i.InstanceToken = v }},
 	{"detached_at", func(i *Info, v string) { i.DetachedAt = v }},

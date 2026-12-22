@@ -177,14 +177,20 @@ func isDrainAckStopPendingInfo(info sessionpkg.Info) bool {
 // the wakeTargets/startCandidates append, and the post-loop scans read only
 // orderedBeads[i].ID. On a persist error the input Info is returned unchanged with a
 // false ok, so the caller skips the fold (identical to the old bool-return).
-func markDrainAckStopPending(info sessionpkg.Info, sessFront *sessionpkg.Store, clk clock.Clock, stderr io.Writer) (sessionpkg.Info, bool) {
+//
+// controllerReason is the reason of the controller drain that was acknowledged,
+// or empty when the session acknowledged on its own; finalization needs it (see
+// finalizeDrainAckStoppedSession) and always finds this write's value.
+func markDrainAckStopPending(info sessionpkg.Info, controllerReason string, sessFront *sessionpkg.Store, clk clock.Clock, stderr io.Writer) (sessionpkg.Info, bool) {
 	if info.ID == "" || sessFront == nil {
 		return info, false
 	}
 	if stderr == nil {
 		stderr = io.Discard
 	}
-	updated, err := sessFront.ApplyPatchInfo(info, sessionpkg.DrainAckStopPendingPatch(clk.Now().UTC()))
+	patch := sessionpkg.DrainAckStopPendingPatch(clk.Now().UTC())
+	patch[sessionpkg.DrainAckControllerReasonKey] = controllerReason
+	updated, err := sessFront.ApplyPatchInfo(info, patch)
 	if err != nil {
 		name := strings.TrimSpace(info.SessionNameMetadata)
 		if name == "" {
@@ -754,6 +760,30 @@ func (r drainAckFinalizeResult) applyTo(info sessionpkg.Info) sessionpkg.Info {
 	return info
 }
 
+// drainAckOriginUnread reports that a session kept by its pin must be left as
+// it is this tick, because who acknowledged its drain could not be read: taking
+// it for a self-drain would close the bead. The next tick reads again.
+//
+// vazio (no error) → false; falhou/ilegível → true for a pinned session only,
+// any other is finalized as a self-drain, as before.
+func drainAckOriginUnread(cfg *config.City, info sessionpkg.Info, name string, err error, stderr io.Writer) bool {
+	if err == nil || !pinKeepsSession(cfg, info) {
+		return false
+	}
+	fmt.Fprintf(stderr, "session reconciler: leaving pinned '%s' as is, drain-ack origin unread: %v\n", name, err) //nolint:errcheck
+	return true
+}
+
+// withDrainAckControllerReason sets, on the snapshot alone, the drain origin a
+// stop-pending row would carry, for a finalize that skipped that state.
+func withDrainAckControllerReason(info sessionpkg.Info, reason string) sessionpkg.Info {
+	return info.ApplyPatch(sessionpkg.MetadataPatch{sessionpkg.DrainAckControllerReasonKey: reason})
+}
+
+// finalizeDrainAckStoppedSession records the end of a drain-acked runtime: the
+// bead is closed, or left drained or asleep. A controller drain of a session
+// kept by its pin (pinKeepsSession) only stops the runtime: the bead stays open
+// and asleep under the drain's reason, so a later wake finds the conversation.
 func finalizeDrainAckStoppedSession(
 	cityPath string,
 	cfg *config.City,
@@ -811,7 +841,10 @@ func finalizeDrainAckStoppedSession(
 		fmt.Fprintf(stderr, "session reconciler: checking assigned work for drain-acked %s: %v\n", name, assignedErr) //nolint:errcheck
 		hasAssignedWork = true
 	}
-	if closeIfUnassigned && !hasAssignedWork {
+	// vazio → the session acknowledged on its own, or no pin keeps it: finalized
+	// as for any session; falhou/ilegível → see pinKeepsSession: the same.
+	parkPinned := info.DrainAckControllerReason != "" && pinKeepsSession(cfg, info)
+	if closeIfUnassigned && !hasAssignedWork && !parkPinned {
 		if closeSessionBeadIfReachableStoreUnassigned(cityPath, cfg, store, rigStores, info, "drained", clk.Now().UTC(), stderr, true) {
 			closePatch := sessionpkg.ClosePatch(clk.Now().UTC(), "drained")
 			if dops != nil {
@@ -864,6 +897,12 @@ func finalizeDrainAckStoppedSession(
 	batch := sessionpkg.AcknowledgeDrainPatch(clk.Now().UTC(), info.WakeMode == "fresh")
 	if hasAssignedWork {
 		batch = sessionpkg.CompleteDrainPatch(clk.Now().UTC(), string(sessionpkg.SleepReasonIdle), info.WakeMode == "fresh")
+	}
+	if parkPinned {
+		batch = sessionpkg.CompleteDrainPatch(clk.Now().UTC(), info.DrainAckControllerReason, info.WakeMode == "fresh")
+	}
+	if info.DrainAckControllerReason != "" {
+		batch[sessionpkg.DrainAckControllerReasonKey] = ""
 	}
 	// A drain-ack that completes a restart-request cycle (gc session reset →
 	// agent drain-ack) must also consume restart_requested. The drain-ack
@@ -2380,7 +2419,13 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 								}
 								continue
 							}
-							if updated, ok := markDrainAckStopPending(infoByID[id], sessFront, clk, stderr); ok {
+							// vazio → the ack is not the controller's; falhou/ilegível →
+							// see drainAckOriginUnread.
+							controllerReason, _, originErr := readReconcilerDrainAck(infoByID[id], sp, name)
+							if drainAckOriginUnread(cfg, infoByID[id], name, originErr, stderr) {
+								continue
+							}
+							if updated, ok := markDrainAckStopPending(infoByID[id], controllerReason, sessFront, clk, stderr); ok {
 								// markDrainAckStopPending persisted the stop-pending transition and
 								// returned the folded snapshot Info (write-returns-Info, Step 6d) —
 								// assign it directly. Cross-session isDrainAckStopPendingInfo reader.
@@ -2416,8 +2461,17 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 							}
 							continue
 						}
+						// The runtime is already gone, so no stop-pending row carries the
+						// drain's origin: read it from the ack itself.
+						//
+						// vazio → not the controller's ack; falhou/ilegível → see
+						// drainAckOriginUnread.
+						controllerReason, _, originErr := readReconcilerDrainAck(infoByID[id], sp, name)
+						if drainAckOriginUnread(cfg, infoByID[id], name, originErr, stderr) {
+							continue
+						}
 						result := finalizeDrainAckStoppedSession(
-							cityPath, cfg, store, rigStores, infoByID[id], template,
+							cityPath, cfg, store, rigStores, withDrainAckControllerReason(infoByID[id], controllerReason), template,
 							!configuredNames[name], dops, dt, clk, rec, stderr,
 						)
 						// finalizeDrainAckStoppedSession may close the bead in memory; fold
@@ -2838,7 +2892,10 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 						}
 						continue
 					}
-					ackReason, reconcilerOwnedAck := reconcilerDrainAckMatchesSessionInfo(infoByID[id], sp, name)
+					// vazio → not the controller's ack; falhou/ilegível → reads the
+					// same for the cancel arms below, and no stop or finalize for a
+					// pinned session (drainAckOriginUnread).
+					ackReason, reconcilerOwnedAck, originErr := readReconcilerDrainAck(infoByID[id], sp, name)
 					// gc-kkgak: a reconciler-owned drain ack is minted from the
 					// desired-state / assigned-work view. During a partial store
 					// query that view is unreliable, so defer the reconciler-owned
@@ -2974,8 +3031,11 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 						}
 						continue
 					}
+					if drainAckOriginUnread(cfg, infoByID[id], name, originErr, stderr) {
+						continue
+					}
 					if alive {
-						if updated, ok := markDrainAckStopPending(infoByID[id], sessFront, clk, stderr); ok {
+						if updated, ok := markDrainAckStopPending(infoByID[id], ackReason, sessFront, clk, stderr); ok {
 							// markDrainAckStopPending persisted + folded the stop-pending
 							// transition (write-returns-Info, Step 6d) — assign the returned Info,
 							// same as the orphan-arm site above (STEP6-PREPASS-AUDIT group 3).
@@ -2994,8 +3054,9 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 					if reconcilerOwnedAck {
 						finalizeDT = nil
 					}
+					// ackReason is empty unless the ack is the controller's.
 					result := finalizeDrainAckStoppedSession(
-						cityPath, cfg, store, rigStores, infoByID[id], tp.TemplateName,
+						cityPath, cfg, store, rigStores, withDrainAckControllerReason(infoByID[id], ackReason), tp.TemplateName,
 						isPoolManagedSessionInfo(infoByID[id]),
 						dops, finalizeDT,
 						clk, rec, stderr,
@@ -4584,7 +4645,13 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 		// keep the same bead so later wake/restart happens in place instead
 		// of minting a fresh canonical owner.
 		hasAssignedWork := false
-		poolFreeable := !shouldWake && !target.alive && isPoolSessionSlotFreeableInfo(info) && isPoolManagedSessionInfo(info) && !isNamedSessionInfo(info)
+		// A pinned session that is asleep for a freeable reason and not woken this
+		// tick (held, for one) is kept too.
+		//
+		// vazio → not pinned, freed as before; falhou/ilegível → see
+		// pinKeepsSession: freed as before.
+		poolFreeable := !shouldWake && !target.alive && isPoolSessionSlotFreeableInfo(info) && isPoolManagedSessionInfo(info) && !isNamedSessionInfo(info) &&
+			!pinKeepsSession(cfg, info)
 		if poolFreeable {
 			var assignedErr error
 			hasAssignedWork, assignedErr = sessionHasOpenAssignedWorkForReachableStore(cityPath, cfg, store, rigStores, info)
@@ -6106,8 +6173,9 @@ func sessionPinnedAwakeInfo(info sessionpkg.Info) bool {
 }
 
 // pinKeepsSession reports whether the pin (gc session pin) exempts this
-// non-named session from the pool sweep, the orphan drain and close, and the
-// pre-boot reap: the pin is set, the session did not drain itself and its agent
+// non-named session from the pool sweep, the orphan drain and close, the
+// pre-boot reap, the close that follows a controller drain and the close of a
+// freeable pool slot: the pin is set, the session did not drain itself and its agent
 // is still configured. Suspension does not matter here: a suspended
 // agent's pinned session is left parked (see pinWakesSession). A demand-only
 // singleton counts too: `gc session pin` refuses to set a new pin there

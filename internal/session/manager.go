@@ -371,6 +371,9 @@ type Info struct {
 	// restart. The pool-slot retire deadline parses it; an empty or
 	// unparseable value fails closed (no forced retirement).
 	DrainAt string // drain_at (raw RFC3339)
+	// DrainAckControllerReason is the RAW DrainAckControllerReasonKey metadata:
+	// the reason of the controller drain behind a drain-ack stop, or empty.
+	DrainAckControllerReason string // drain_ack_controller_reason (raw)
 	// SleepIntent is the RAW sleep_intent metadata. The sleep-intent branch reads
 	// it as != "" and == "idle-stop-pending".
 	SleepIntent string // sleep_intent (raw)
