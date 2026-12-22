@@ -202,8 +202,8 @@ func readableBeadIDTail(beadID string) string {
 	if beadID == "" {
 		return ""
 	}
-	// Drop a leading "<prefix>-session-" or "<prefix>-" so the tail carries the
-	// distinguishing hash, not the boilerplate. Keep alphanumerics only.
+	// Keep alphanumerics only; the cut to the last maxTail characters below is
+	// what drops a long ID's leading boilerplate.
 	compact := strings.Map(func(r rune) rune {
 		switch {
 		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9':

@@ -1021,7 +1021,8 @@ func healStatePatchWithRollbackInfo(info sessionpkg.Info, alive bool, observed b
 			// ga-4gg4a72: a pinned manual session whose runtime died comes back
 			// on the same conversation, like a named "always" session. A stale
 			// create rollback still resets: that conversation never ran. A wake
-			// that fails clears the key itself, so a corrupt one still heals.
+			// that fails still goes through recordWakeFailure, which clears the
+			// key unless the transcript is on disk (wakeFailureKeepsConversation).
 			//
 			// vazio → not pinned or not manual, reset as before; falhou/ilegível →
 			// only an exact "true" counts as a pin, so reset as before.
