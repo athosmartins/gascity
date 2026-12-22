@@ -1050,7 +1050,8 @@ func buildWorkQuery(a *Agent, topo QueryTopology) string {
 	target := a.poolDemandTarget()
 	legacyTarget := legacyWorkflowControlQualifiedName(target)
 	if legacyTarget == "" {
-		script := standardAssignedWorkQueryScript(topo) +
+		script := workQueryCityDelegation(a, topo, cityWorkQueryDelegationScript()) +
+			standardAssignedWorkQueryScript(topo) +
 			poolDemandOriginGateScriptWithGraphAnchorFallback() +
 			// Define the ordinary pool reader before the narrower anchor reader.
 			// Besides keeping the generated tiers easy to identify mechanically,
@@ -1099,7 +1100,8 @@ func buildAssignedInProgressQuery(a *Agent, topo QueryTopology) string {
 	if legacyWorkflowControlQualifiedName(target) != "" {
 		return shellquote.Join([]string{"sh", "-c", legacyControlAssignedInProgressWorkQueryScript(topo) + `printf "[]"`})
 	}
-	return shellquote.Join([]string{"sh", "-c", standardAssignedInProgressWorkQueryScript(topo) + `printf "[]"`})
+	prefix := workQueryCityDelegation(a, topo, cityAssignedProbeDelegationScript("1a"))
+	return shellquote.Join([]string{"sh", "-c", prefix + standardAssignedInProgressWorkQueryScript(topo) + `printf "[]"`})
 }
 
 // EffectiveAssignedReadyQuery returns the assigned-ready-only command for
@@ -1121,7 +1123,8 @@ func buildAssignedReadyQuery(a *Agent, topo QueryTopology) string {
 	if legacyWorkflowControlQualifiedName(target) != "" {
 		return shellquote.Join([]string{"sh", "-c", legacyControlAssignedReadyWorkQueryScript(topo) + `printf "[]"`})
 	}
-	return shellquote.Join([]string{"sh", "-c", standardAssignedReadyWorkQueryScript(topo) + `printf "[]"`})
+	prefix := workQueryCityDelegation(a, topo, cityAssignedProbeDelegationScript("1b"))
+	return shellquote.Join([]string{"sh", "-c", prefix + standardAssignedReadyWorkQueryScript(topo) + `printf "[]"`})
 }
 
 // EffectiveRoutedPoolQuery returns the routed-pool-only command for prompt
@@ -1141,7 +1144,9 @@ func buildRoutedPoolQuery(a *Agent, topo QueryTopology) string {
 	target := a.poolDemandTarget()
 	legacyTarget := legacyWorkflowControlQualifiedName(target)
 	if legacyTarget == "" {
-		return routedPoolWorkQueryCommand(topo, target)
+		// ga-ica007: the prompt-side Step 1c delegates to the city's pool-probe.sh too.
+		prefix := workQueryCityDelegation(a, topo, cityPoolProbeDelegationScript())
+		return shellquote.Join([]string{"sh", "-c", prefix + routedPoolWorkQueryProbeScript(topo, 1), "--", target})
 	}
 	return routedPoolWorkQueryCommand(topo, target, legacyTarget)
 }
