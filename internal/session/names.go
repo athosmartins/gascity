@@ -423,12 +423,14 @@ func ensureSessionNameAvailableForSelfAndOwner(store beads.Store, name, selfID, 
 // backing store, so a plain (cache-served) open-only read would be staler than
 // the check used to be, and the live status-filtered read is cheap.
 func sessionNameHolderCandidates(store beads.Store, name string) ([]beads.Bead, error) {
+	// vazio → sem dono por session_name; falhou/ilegível → devolve o erro e o nome não é concedido.
 	held, err := ExactMetadataSessionCandidates(store, true,
 		map[string]string{"session_name": name},
 	)
 	if err != nil {
 		return nil, err
 	}
+	// vazio → sem dono vivo; falhou/ilegível → devolve o erro e o nome não é concedido.
 	live, err := liveExactMetadataSessionCandidates(store, false,
 		map[string]string{"alias": name},
 		map[string]string{"agent_name": name},
@@ -592,6 +594,7 @@ func noLiveSessionNameCollisions(store beads.Store, name, selfID, selfOwner stri
 	// for closed rows would only add five full scans of them (ga-1g2if1). Read
 	// live so a bead another process created a moment ago still counts, as it
 	// did when this asked for closed rows.
+	// vazio → nenhuma colisão; falhou/ilegível → false (o nome é tratado como ocupado).
 	all, err := liveExactMetadataSessionCandidates(store, false,
 		map[string]string{"session_name": name},
 		map[string]string{"alias": name},

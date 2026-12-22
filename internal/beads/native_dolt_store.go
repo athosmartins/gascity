@@ -1525,6 +1525,7 @@ func nativeSearchIssues(ctx context.Context, storage beadslib.Storage, query Lis
 	}
 	probe := filter
 	probe.Limit = SelectiveProbeLimit
+	// vazio → conjunto completo (abaixo do limite); falhou → devolve o erro a List, nunca vira lista vazia.
 	issues, err := storage.SearchIssues(ctx, "", probe)
 	if err != nil || len(issues) < SelectiveProbeLimit {
 		return issues, err
