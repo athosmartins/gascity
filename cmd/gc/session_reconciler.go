@@ -3608,15 +3608,23 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 							// The staged scripts tree is inert for a fresh-wake
 							// session (city scripts are read fresh at use), so a
 							// restart only to re-copy it burns the dispatch.
-							// vazio → not scripts-only; falhou/ilegível → same,
-							// normal drain.
+							// vazio → no stored breakdown, not scripts-only,
+							// normal drain; falhou/ilegível → same for the stored
+							// breakdown. An unreadable current tree also answers
+							// scripts-only: no drain, baseline kept, reported.
 							if freshWake && runtime.ConfigDriftIsCopyEntryContentOnly(infoByID[id].CoreHashBreakdown, agentCfg, runtime.ScriptsCopyRelDst) {
+								reason := "ephemeral_scripts_content_only"
+								if copyEntryContentUnreadable(agentCfg, runtime.ScriptsCopyRelDst) {
+									reason = "fresh_scripts_unreadable"
+									fmt.Fprintf(stderr, "config-drift %s: cannot read %s; baseline kept, session not drained\n", name, runtime.ScriptsCopyRelDst) //nolint:errcheck
+								} else {
+									fmt.Fprintf(stdout, "Skipping config-drift drain for '%s': scripts-only content drift (fresh-wake session)\n", name) //nolint:errcheck
+								}
 								if trace != nil {
 									trace.RecordDecision(TraceSiteReconcilerConfigDrift, TraceReasonConfigDrift, TraceOutcomeDeferredActive, tp.TemplateName, name, configDriftTracePayload(storedHash, currentHash, driftedFields, traceRecordPayload{
-										"active_reason": "ephemeral_scripts_content_only",
+										"active_reason": reason,
 									}))
 								}
-								fmt.Fprintf(stdout, "Skipping config-drift drain for '%s': scripts-only content drift (fresh-wake session)\n", name) //nolint:errcheck
 								continue
 							}
 							if launchOnlyDrift {
