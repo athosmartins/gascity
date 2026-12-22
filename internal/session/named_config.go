@@ -83,9 +83,11 @@ func NamedSessionBackingTemplate(spec NamedSessionSpec) string {
 // [[named_session]] backs. A floor of 1 keeps the one session running without
 // demand, so that template is not demand-only. The controller owns such a template's
 // only session: it starts it while the pool has work for it and drains it when
-// the pool has none. Nothing else can start it or keep it running: not an API
-// create, not pin_awake, not an explicit wake request (#6858). This is the
-// shape `gc config show --validate` warns about.
+// the pool has none. An API create or an explicit wake request cannot start it
+// or keep it running, and `gc session pin` refuses to pin it (#6858). The one
+// exception (ga-esorlre.6): a pin_awake already on the session bead, such as
+// one set before this refusal existed, is honoured by the reconciler (cmd/gc
+// pinKeepsSession). This is the shape `gc config show --validate` warns about.
 func IsDemandOnlySingletonTemplate(cfg *config.City, agentCfg *config.Agent) bool {
 	if cfg == nil || agentCfg == nil || !agentCfg.UsesCanonicalSingletonPoolIdentity() {
 		return false
@@ -108,10 +110,10 @@ func IsDemandOnlySingletonTemplate(cfg *config.City, agentCfg *config.Agent) boo
 // pool capacity of a demand-only singleton template (see
 // IsDemandOnlySingletonTemplate); agentCfg is the agent that owns info's
 // template. The controller keeps such a session only while the pool has work
-// for it, so neither pin_awake nor an explicit wake request can start it or
-// keep it running (#6858). Named and manual sessions of the same template
-// start on their own terms and are excluded. CLI and API refusals share this
-// classification.
+// for it, so an explicit wake request cannot start it and a new pin is refused
+// (#6858); for a pin already on the bead see IsDemandOnlySingletonTemplate.
+// Named and manual sessions of the same template start on their own terms and
+// are excluded. CLI and API refusals share this classification.
 //
 // A singleton template supports neither multiple sessions nor instance
 // expansion, so the session's own origin markers decide it: an explicit
