@@ -3379,7 +3379,7 @@ func executePlannedStartsTraced(
 		}
 		if wakeCount >= maxWakes {
 			for _, candidate := range waveCandidates {
-				markWakeBudgetDeferred(candidate.name(), clk)
+				markWakeBudgetDeferred(candidate.info, clk)
 				logLifecycleOutcome(stderr, "start", wave, candidate.name(), candidate.logicalTemplate(cfg), "deferred_by_wake_budget", time.Time{}, time.Time{}, nil)
 			}
 			continue
@@ -3404,7 +3404,7 @@ func executePlannedStartsTraced(
 		for offset := 0; offset < len(ready); {
 			if wakeCount >= maxWakes {
 				for _, candidate := range ready[offset:] {
-					markWakeBudgetDeferred(candidate.name(), clk)
+					markWakeBudgetDeferred(candidate.info, clk)
 					logLifecycleOutcome(stderr, "start", wave, candidate.name(), candidate.logicalTemplate(cfg), "deferred_by_wake_budget", time.Time{}, time.Time{}, nil)
 				}
 				break
@@ -3439,7 +3439,7 @@ func executePlannedStartsTraced(
 						// Every start slot is taken: the same queue wait as the
 						// wake budget. A canceled context is not a wait.
 						if outcome == "deferred_by_async_start_limit" {
-							markWakeBudgetDeferred(candidate.name(), clk)
+							markWakeBudgetDeferred(candidate.info, clk)
 						}
 						logLifecycleOutcome(stderr, "start", wave, candidate.name(), candidate.logicalTemplate(cfg), outcome, time.Time{}, time.Time{}, nil)
 						continue

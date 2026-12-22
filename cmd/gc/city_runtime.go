@@ -3765,7 +3765,7 @@ func (cr *CityRuntime) loadSessionBeadSnapshotWithPartial() (*sessionBeadSnapsho
 	// reaper and the reconcile pass of the same tick give a create made after the
 	// previous tick's snapshot a whole lease window (ga-h2y6rsc). A failed load
 	// returned above and registers nothing.
-	notePendingCreatesSeenByTick(sessionBeads.OpenInfos(), clock.Real{})
+	notePendingCreatesSeenByTick(cr.cityPath, sessionBeads.OpenInfos(), clock.Real{})
 	return sessionBeads, false
 }
 
