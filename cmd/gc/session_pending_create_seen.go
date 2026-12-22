@@ -37,13 +37,31 @@ import (
 //   - A supervisor restart drops it, which only gives every pending create one more
 //     lease window counted from the first snapshot of the new process.
 //
-// Entries are keyed by session_name and dropped when the session is no longer a
-// never-started pending create in the tick's snapshot (started, rolled back, closed).
+// A supervisor runs one reconciler per city in this one process, so every entry
+// remembers the city that registered it: a city's snapshot only drops its own
+// entries. Entries are keyed by session bead ID and session_name, and dropped when
+// the session is no longer a never-started pending create in that city's snapshot
+// (started, rolled back, closed).
+
+type pendingCreateSighting struct {
+	cityPath string
+	at       time.Time
+}
 
 var pendingCreateFirstSeen = struct {
 	sync.Mutex
-	at map[string]time.Time
-}{at: map[string]time.Time{}}
+	at map[string]pendingCreateSighting
+}{at: map[string]pendingCreateSighting{}}
+
+// pendingCreateKey identifies one create across the cities of the process. It is
+// "" for a session with no session_name, which is never tracked.
+func pendingCreateKey(i sessionpkg.Info) string {
+	name := strings.TrimSpace(i.SessionNameMetadata)
+	if name == "" {
+		return ""
+	}
+	return i.ID + "\x00" + name
+}
 
 func pendingCreateSeenClockNow(clk clock.Clock) time.Time {
 	if clk != nil {
@@ -63,12 +81,12 @@ func isNeverStartedPendingCreate(i sessionpkg.Info) bool {
 // controller calls it on every successful session snapshot load, which is before any
 // lease predicate of the tick (the stuck-creating reaper and the reconcile pass).
 //
-// sessions is the tick's session snapshot. An empty snapshot changes nothing: it
+// sessions is the session snapshot of the city at cityPath. An empty snapshot changes nothing: it
 // cannot tell "no creates left" from "the read came back empty", and pruning on it
 // would send every still-pending create back to the CreatedAt anchor (the old, earlier
 // rollback). Pruning is only for memory; a pruned entry that is registered again later
 // just starts that create's lease later, never earlier.
-func notePendingCreatesSeenByTick(sessions []sessionpkg.Info, clk clock.Clock) {
+func notePendingCreatesSeenByTick(cityPath string, sessions []sessionpkg.Info, clk clock.Clock) {
 	if len(sessions) == 0 {
 		return
 	}
@@ -78,22 +96,25 @@ func notePendingCreatesSeenByTick(sessions []sessionpkg.Info, clk clock.Clock) {
 		if !isNeverStartedPendingCreate(session) {
 			continue
 		}
-		name := strings.TrimSpace(session.SessionNameMetadata)
-		if name == "" {
+		key := pendingCreateKey(session)
+		if key == "" {
 			continue
 		}
-		current[name] = struct{}{}
+		current[key] = struct{}{}
 	}
 	pendingCreateFirstSeen.Lock()
 	defer pendingCreateFirstSeen.Unlock()
-	for name := range pendingCreateFirstSeen.at {
-		if _, ok := current[name]; !ok {
-			delete(pendingCreateFirstSeen.at, name)
+	for key, sighting := range pendingCreateFirstSeen.at {
+		if sighting.cityPath != cityPath {
+			continue
+		}
+		if _, ok := current[key]; !ok {
+			delete(pendingCreateFirstSeen.at, key)
 		}
 	}
-	for name := range current {
-		if _, ok := pendingCreateFirstSeen.at[name]; !ok {
-			pendingCreateFirstSeen.at[name] = now
+	for key := range current {
+		if _, ok := pendingCreateFirstSeen.at[key]; !ok {
+			pendingCreateFirstSeen.at[key] = pendingCreateSighting{cityPath: cityPath, at: now}
 		}
 	}
 }
@@ -101,12 +122,12 @@ func notePendingCreatesSeenByTick(sessions []sessionpkg.Info, clk clock.Clock) {
 // pendingCreateFirstSeenAt returns when a tick first examined session, or false when
 // no tick has registered it (the lease then keeps its CreatedAt anchor).
 func pendingCreateFirstSeenAt(i sessionpkg.Info) (time.Time, bool) {
-	name := strings.TrimSpace(i.SessionNameMetadata)
-	if name == "" {
+	key := pendingCreateKey(i)
+	if key == "" {
 		return time.Time{}, false
 	}
 	pendingCreateFirstSeen.Lock()
 	defer pendingCreateFirstSeen.Unlock()
-	at, ok := pendingCreateFirstSeen.at[name]
-	return at, ok
+	sighting, ok := pendingCreateFirstSeen.at[key]
+	return sighting.at, ok
 }

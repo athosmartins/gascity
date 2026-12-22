@@ -46,12 +46,12 @@ func wakeBudgetClockNow(clk clock.Clock) time.Time {
 	return time.Now()
 }
 
-// markWakeBudgetDeferred records that sessionName was held back just now by the
+// markWakeBudgetDeferred records that the create i was held back just now by the
 // start budget: the per-tick wake budget, or (async starts) every in-flight start
 // slot being taken.
-func markWakeBudgetDeferred(sessionName string, clk clock.Clock) {
-	sessionName = strings.TrimSpace(sessionName)
-	if sessionName == "" {
+func markWakeBudgetDeferred(i sessionpkg.Info, clk clock.Clock) {
+	key := pendingCreateKey(i)
+	if key == "" {
 		return
 	}
 	now := wakeBudgetClockNow(clk)
@@ -65,7 +65,7 @@ func markWakeBudgetDeferred(sessionName string, clk clock.Clock) {
 		}
 		wakeBudgetDeferrals.lastPruned = now
 	}
-	wakeBudgetDeferrals.at[sessionName] = now
+	wakeBudgetDeferrals.at[key] = now
 }
 
 // wakeBudgetHoldsPendingCreate reports whether i is a never-started pending
@@ -75,13 +75,13 @@ func wakeBudgetHoldsPendingCreate(i sessionpkg.Info, clk clock.Clock) bool {
 	if strings.TrimSpace(i.LastWokeAt) != "" {
 		return false
 	}
-	name := strings.TrimSpace(i.SessionNameMetadata)
-	if name == "" {
+	key := pendingCreateKey(i)
+	if key == "" {
 		return false
 	}
 	now := wakeBudgetClockNow(clk)
 	wakeBudgetDeferrals.Lock()
 	defer wakeBudgetDeferrals.Unlock()
-	at, ok := wakeBudgetDeferrals.at[name]
+	at, ok := wakeBudgetDeferrals.at[key]
 	return ok && now.Sub(at) < wakeBudgetDeferralHold
 }
