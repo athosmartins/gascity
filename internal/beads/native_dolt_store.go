@@ -1510,8 +1510,9 @@ func (s *NativeDoltStore) List(query ListQuery) ([]Bead, error) {
 // upstream had no more, so the page is the complete candidate set (and a page
 // that a predicate applied only client-side would later thin out cannot be
 // mistaken for a complete one); a full page may be cut short, so the query is
-// repeated unbounded. A caller-supplied limit already reaches upstream and is
-// left alone.
+// repeated unbounded. A filter that already carries a limit is left alone. A
+// caller limit that was not pushed down (filter.Limit is 0) does not stop the
+// probe.
 //
 // Only queries that are selective by nature are probed: a status-filtered,
 // label-free metadata lookup. A query that includes closed rows can match a

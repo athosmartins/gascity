@@ -1,6 +1,7 @@
 package session
 
 import (
+	"context"
 	"errors"
 	"strings"
 	"testing"
@@ -91,14 +92,17 @@ func TestNoLiveSessionNameCollisionsNeverReadsClosedRows(t *testing.T) {
 // The freshness regression the review found: a bead another process creates
 // straight in the backing store is invisible to a cache that has not seen it
 // yet. The checks must still see it, as they did while every lookup asked for
-// closed rows (which always reaches the backing store).
+// closed rows (which always reaches the backing store). The cache has to be
+// fully primed (Prime): after PrimeActive alone it stays partial, a lookup with
+// no status goes to the backing store with or without Live, and these tests
+// would pass without the flag they guard.
 func TestEnsureSessionNameAvailableSeesLiveBeadsTheCacheHasNotSeen(t *testing.T) {
 	for _, key := range []string{"alias", "agent_name", "template", "common_name"} {
 		t.Run(key, func(t *testing.T) {
 			backing := beads.NewMemStore()
 			cache := beads.NewCachingStoreForTest(backing, nil)
-			if err := cache.PrimeActive(); err != nil {
-				t.Fatalf("PrimeActive: %v", err)
+			if err := cache.Prime(context.Background()); err != nil {
+				t.Fatalf("Prime: %v", err)
 			}
 			if _, err := backing.Create(beads.Bead{
 				Type:     BeadType,
@@ -118,8 +122,8 @@ func TestEnsureSessionNameAvailableSeesLiveBeadsTheCacheHasNotSeen(t *testing.T)
 func TestNoLiveSessionNameCollisionsSeesLiveBeadsTheCacheHasNotSeen(t *testing.T) {
 	backing := beads.NewMemStore()
 	cache := beads.NewCachingStoreForTest(backing, nil)
-	if err := cache.PrimeActive(); err != nil {
-		t.Fatalf("PrimeActive: %v", err)
+	if err := cache.Prime(context.Background()); err != nil {
+		t.Fatalf("Prime: %v", err)
 	}
 	if _, err := backing.Create(beads.Bead{
 		Type:     BeadType,
