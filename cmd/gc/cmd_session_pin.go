@@ -118,9 +118,9 @@ func cmdSessionSetPin(args []string, pinned bool, stdout, stderr io.Writer, json
 		return 1
 	}
 	if pinned && !materializedForPin && cfg != nil {
-		// Pool demand alone starts and keeps a demand-only singleton's session;
-		// the reconciler never reads pin_awake for it, so refuse instead of
-		// reporting a pin that does nothing (#6858).
+		// Pool demand alone starts and keeps a demand-only singleton's session,
+		// so a new pin on it is refused (#6858). A pin_awake already on the bead
+		// is still honoured by the reconciler (ga-esorlre.6, pinKeepsSession).
 		info, err := sessionFrontDoor(sessStore).Get(id)
 		if err != nil {
 			fmt.Fprintf(stderr, "gc session %s: %v\n", action, err) //nolint:errcheck
