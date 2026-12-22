@@ -250,8 +250,8 @@ func copyEntryContentUnreadable(cfg runtime.Config, relDst string) bool {
 // creation_complete_at: the config hash, state=active and the claim are written
 // together, so priming and self-claim happen after it.
 //
-// vazio → not in the window, the drain proceeds; falhou/ilegível → same, the
-// exemption needs proof of a recent start.
+// vazio → no readable anchor at all, not in the window, the drain proceeds;
+// falhou/ilegível → same, the exemption needs proof of a recent start.
 func withinAsyncStartDriftWindow(info sessionpkg.Info, stateBeforeHeal sessionpkg.State, pendingCreateStartedAt string, now time.Time) bool {
 	anchor, ok := parseRFC3339Metadata(info.CreationCompleteAt)
 	if stateBeforeHeal == sessionpkg.StateCreating {
