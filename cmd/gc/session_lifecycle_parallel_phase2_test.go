@@ -17,6 +17,13 @@ import (
 func TestPhase2InitialInputDelivery(t *testing.T) {
 	reporter := newPhase2Reporter(t, "phase2-input-delivery")
 
+	// WC-INPUT-002/004/005 expect a resumed wake to carry the whole startup
+	// prompt. This fork sends a short notice by default (ga-esorlre.3), so the
+	// requirements are checked with the knob that restores the upstream payload;
+	// the default is covered by TestRestartPromptNudge_* and
+	// TestPrepareStartCandidate_ResumedSessionGetsTheShortNotice*.
+	t.Setenv(resumeFullPromptEnv, "1")
+
 	// The resume cases below model a legitimate resume (the keyed transcript is
 	// present on disk). Stub the stale-resume probe to report "present" so the
 	// pre-flight guard does not reclassify these resumes as fresh starts; the
