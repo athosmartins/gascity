@@ -955,6 +955,7 @@ func buildDesiredStateWithSessionBeadsAt(
 		// an explicit-handle CachingStore returns its memoized pre-write live
 		// snapshot as the authoritative demand read.
 		demandReadyCache := newReadyDemandCache()
+		demandReadyCache.diskHold = newDemandDiskHold(cityPath, stderr)
 		controlDispatcherOpenDemand := openControlDispatcherDemand(cfg, unassignedRoutedBeads)
 		recordDemandSubPhase(trace, "demand_snapshot.collect_unassigned_routed", subPhaseStart, map[string]any{
 			"beads": len(unassignedRoutedBeads),
@@ -2138,6 +2139,9 @@ func defaultScaleCheckCountsAndDemand(cfg *config.City, targets []defaultScaleCh
 			}
 			group.byTemplate[template] = append(group.byTemplate[template], b)
 		}
+		if cache != nil {
+			holdDemandRows(cfg, group.byTemplate, cache.diskHold)
+		}
 	}
 	for _, template := range templateOrder {
 		seen := make(map[string]struct{})
@@ -2648,6 +2652,10 @@ func liveReadyForControllerDemandQuery(store beads.Store, query beads.ReadyQuery
 // starve spawns; correctness outranks latency on the demand path, so the fix is
 // fewer full reads, never a bounded-but-lossy read.
 type readyDemandCache struct {
+	// diskHold drops from a template's demand the rows the city's disk floor
+	// holds back (ga-z1drlu7). nil holds nothing.
+	diskHold demandDiskHoldFunc
+
 	mu     sync.Mutex
 	live   map[beads.Store]*readyDemandEntry
 	cached map[beads.Store]*readyDemandEntry

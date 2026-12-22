@@ -364,12 +364,15 @@ func legacyEphemeralPoolDemandShell(limit int, topo QueryTopology, quiet bool) s
 // (printf "[]") for the empty case.
 func poolDemandFirstRowFunctionScript(topo QueryTopology) string {
 	fed := topo.FederatedReady
-	return `probe_pool_demand() { ` +
+	return diskHoldFunctionScript() + `probe_pool_demand() { ` +
 		`target="$1"; ` +
 		`[ -z "$target" ] && return 1; ` +
 		`r=$(` + routedReadyTierCommand(topo) + `)` + readyReaderFailurePropagation(fed) + `; ` +
 		poolDemandVetoShell("r", "r", 0) +
 		poolDemandLiveRunShell("r") +
+		// ga-z1drlu7: ahead of the served window, or held stories would fill it
+		// and hide the formula work behind them.
+		poolDemandDiskHoldShell("r") +
 		poolDemandServeWindowShell("r", 20) +
 		preferExecutablePoolDemandScript() +
 		`[ -n "$r" ] && [ "$r" != "[]" ] && printf "%s" "$r" && exit 0; ` +
@@ -436,10 +439,11 @@ func routedReadyTierCommand(topo QueryTopology) string {
 // form needed no new failure clause when the federated reader arrived — it is
 // the shape readyReaderFailurePropagation gives the worker-side tiers.
 func poolDemandCountShell(target string, topo QueryTopology) string {
-	script := `target="$1"; ` +
+	script := diskHoldFunctionScript() + `target="$1"; ` +
 		`ready_json=$(` + bdReadyPoolDemandShell("--limit 0", topo) + `) || exit $?; ` +
 		poolDemandVetoShell("ready_json", "ready_json", 0) +
 		poolDemandLiveRunShell("ready_json") +
+		poolDemandDiskHoldShell("ready_json") +
 		`legacy_candidates=$(` + bdReadyPoolDemandMigrationShell("--limit 0", topo) + `) || exit $?; ` +
 		`legacy_json=$(printf "%s" "$legacy_candidates" | ` + poolDemandMigrationFilterJQ(0) + `) || exit $?; ` +
 		poolDemandVetoShell("legacy_json", "legacy_json", 0) +
