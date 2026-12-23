@@ -779,9 +779,12 @@ func (r cliBeadRouter) Route(_ context.Context, req sling.RouteRequest) error {
 	}
 	// A nil from SetMetadata is not proof the write stuck (ga-66wc), so read the
 	// bead back from the store that took the write: under a graph binding a wisp
-	// root lives in req.Store, not in deps.Store.
+	// root lives in req.Store, not in deps.Store. Read through the Live handle:
+	// a CachingStore answers Get from memory, which can hold the value even when
+	// the store does not have it (a failed post-write refresh patches the cache
+	// with it, and a write the cache already matches is skipped).
 	// vazio → gc.routed_to absent or different: Route fails, the write did not take effect; falhou/ilegível → Route fails as unverified.
-	written, err := store.Get(req.BeadID)
+	written, err := beads.HandlesFor(store).Live.Get(req.BeadID)
 	if err != nil {
 		return fmt.Errorf("verifying gc.routed_to on %s after write: %w", req.BeadID, err)
 	}
