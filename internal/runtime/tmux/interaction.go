@@ -667,28 +667,47 @@ func approvalOptionLabels(approval *parsedApproval) []string {
 	return labels
 }
 
-// checkNoApprovalPrompt returns an error wrapping runtime.ErrPendingInteraction
-// when the pane is showing a permission prompt. Text typed into the prompt
-// would be read as menu input — Enter picks the highlighted "Yes" and a digit
-// picks that option — so delivery paths call this before sending any text.
-// Capture failures are returned as-is for the caller to classify.
-func (t *Tmux) checkNoApprovalPrompt(name string) error {
-	return t.checkNoApprovalPromptIn(name, name)
+// checkNothingAwaitsHuman returns an error when text or a key sent to session
+// name could answer something only its human may answer (ga-0kr62ou):
+//
+//   - a permission prompt on screen: wraps runtime.ErrPendingInteraction;
+//   - a selection menu on screen, Claude Code's own state saying it waits, or
+//     that state not being checkable: wraps runtime.ErrPendingInteraction and
+//     runtime.ErrNudgeDeferred;
+//   - a pane that cannot be captured: the capture error.
+//
+// A session or tmux server that is gone keeps its own error.
+func (t *Tmux) checkNothingAwaitsHuman(name string) error {
+	return t.checkNothingAwaitsHumanIn(name, name)
 }
 
-// checkNoApprovalPromptIn is checkNoApprovalPrompt for session name's agent
-// pane target (a pane id in a multi-pane session).
-func (t *Tmux) checkNoApprovalPromptIn(name, target string) error {
+// checkNothingAwaitsHumanIn is checkNothingAwaitsHuman for session name's
+// agent pane target (a pane id in a multi-pane session).
+func (t *Tmux) checkNothingAwaitsHumanIn(name, target string) error {
 	paneText, err := t.CapturePane(target, 40)
 	if err != nil {
 		return err
 	}
-	approval := parseApprovalPrompt(paneText)
-	if approval == nil {
-		return nil
+	if approval := parseApprovalPrompt(paneText); approval != nil {
+		return fmt.Errorf("%w: session %q is waiting on a permission prompt (%s, request %s); answer it with respond (approve or deny) before sending text",
+			runtime.ErrPendingInteraction, name, approvalPromptText(approval), "tmux-"+approvalHash(approval))
 	}
-	return fmt.Errorf("%w: session %q is waiting on a permission prompt (%s, request %s); answer it with respond (approve or deny) before sending text",
-		runtime.ErrPendingInteraction, name, approvalPromptText(approval), "tmux-"+approvalHash(approval))
+	if paneShowsOpenMenu(strings.Split(paneText, "\n")) {
+		return fmt.Errorf("%w: %w: session %q shows an open selection menu",
+			runtime.ErrPendingInteraction, runtime.ErrNudgeDeferred, name)
+	}
+	reason, err := t.claudeWaiting(name, target)
+	switch {
+	case errors.Is(err, ErrSessionNotFound), errors.Is(err, ErrNoServer):
+		return err
+	case err != nil:
+		return fmt.Errorf("%w: %w: cannot tell whether session %q is waiting on its human: %w",
+			runtime.ErrPendingInteraction, runtime.ErrNudgeDeferred, name, err)
+	case reason != "":
+		return fmt.Errorf("%w: %w: session %q: %s",
+			runtime.ErrPendingInteraction, runtime.ErrNudgeDeferred, name, reason)
+	}
+	return nil
 }
 
 // Respond's verify polling; variables so tests can shrink them. Under load

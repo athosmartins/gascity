@@ -55,14 +55,18 @@ func TestProviderNudgeDefersWithSentinelOnOpenMenu(t *testing.T) {
 	}
 }
 
-func TestProviderNudgeNowStaysTheExplicitOverride(t *testing.T) {
+// The immediate path is what wait-idle delivery ends in, so it is no override:
+// text typed into an open menu is the human's answer, whoever sends it.
+func TestProviderNudgeNowRefusesAnOpenMenu(t *testing.T) {
 	fe := &menuPaneExecutor{pane: askUserQuestionPane}
 	p := &Provider{tm: &Tmux{cfg: DefaultConfig(), exec: fe}}
 
-	if err := p.NudgeNow("mayor", runtime.TextContent("operator typed this on purpose")); err != nil {
-		t.Fatalf("NudgeNow = %v, want nil: the explicit immediate path is not guarded", err)
+	err := p.NudgeNow("mayor", runtime.TextContent("reminder"))
+
+	if !errors.Is(err, runtime.ErrNudgeDeferred) {
+		t.Fatalf("NudgeNow = %v, want runtime.ErrNudgeDeferred", err)
 	}
-	if len(fe.typedKeys()) == 0 {
-		t.Fatal("NudgeNow typed nothing")
+	if typed := fe.typedKeys(); len(typed) != 0 {
+		t.Fatalf("typed into the menu: %v", typed)
 	}
 }

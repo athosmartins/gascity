@@ -560,9 +560,9 @@ func (p *Provider) Nudge(name string, content []runtime.ContentBlock) error {
 	// in scrollback during inter-tool-call gaps, so immediate send-keys
 	// would inject text mid-execution. See upstream dfd945e9/6bc898ce.
 	if idleTimeout := p.tm.cfg.NudgeIdleTimeout; idleTimeout > 0 {
-		// A pending permission prompt does not turn idle on its own, and
+		// Something waiting on the human does not turn idle on its own, and
 		// NudgeNow refuses it anyway: refuse it now, not after the whole wait.
-		if err := p.tm.checkNoApprovalPrompt(name); errors.Is(err, runtime.ErrPendingInteraction) {
+		if err := p.tm.checkNothingAwaitsHuman(name); errors.Is(err, runtime.ErrPendingInteraction) {
 			return err
 		}
 		// Best-effort wait — if it fails (session gone, timeout), proceed
@@ -579,12 +579,7 @@ func (p *Provider) Nudge(name string, content []runtime.ContentBlock) error {
 	}
 	// The wait above is best-effort and falls through on timeout, which is
 	// right for a busy agent (Claude queues the text) but wrong for an open
-	// selection menu: the text would be taken as the human's answer
-	// (ga-0kr62ou). A failed capture (session gone) falls through to the
-	// pre-existing behaviour. NudgeNow stays the explicit override.
-	if open, err := p.tm.HasOpenMenu(name); err == nil && open {
-		return fmt.Errorf("%w: %s", runtime.ErrNudgeDeferred, name)
-	}
+	// question: NudgeNow refuses that itself (ga-0kr62ou).
 	return p.NudgeNow(name, content)
 }
 
@@ -617,7 +612,7 @@ func (p *Provider) NudgeNow(name string, content []runtime.ContentBlock) error {
 
 	// Never type into a pending permission prompt: Enter would pick the
 	// highlighted option ("Yes") and digits would pick others (#2892).
-	if err := p.tm.checkNoApprovalPrompt(name); err != nil {
+	if err := p.tm.checkNothingAwaitsHuman(name); err != nil {
 		if errors.Is(err, ErrSessionNotFound) || errors.Is(err, ErrNoServer) {
 			return nil
 		}

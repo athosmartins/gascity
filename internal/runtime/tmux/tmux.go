@@ -2563,11 +2563,11 @@ func (t *Tmux) sendNudgeSubmitSequence(target string, keys []string) error {
 // queue up and execute one at a time. This prevents garbled input when
 // SessionStart hooks and nudges arrive simultaneously.
 //
-// It never types into a pending permission prompt: under the lock it checks
-// the pane before the first key, again immediately before the paste, and
-// again immediately before every submit key, and returns an error wrapping
-// runtime.ErrPendingInteraction when a prompt is showing, or the capture error
-// when a check cannot read the pane (#2892).
+// It never types while the session waits on its human: under the lock it runs
+// checkNothingAwaitsHuman before the first key, again immediately before the
+// paste, and again immediately before every submit key, and returns an error
+// wrapping runtime.ErrPendingInteraction when something is waiting, or the
+// capture error when a check cannot read the pane (#2892, ga-0kr62ou).
 func (t *Tmux) NudgeSession(session, message string) error {
 	return t.nudgeSession(
 		session,
@@ -2579,15 +2579,15 @@ func (t *Tmux) NudgeSession(session, message string) error {
 	)
 }
 
-// pendingPromptRecheck returns NudgeSession's under-the-lock look for a
-// permission prompt. A capture that fails refuses the nudge as a prompt on
+// pendingPromptRecheck returns NudgeSession's under-the-lock look for
+// anything waiting on the human. A capture that fails refuses the nudge as a prompt on
 // screen does, the way NudgeNow's first check refuses a pane it cannot read:
 // what the look cannot see may be a prompt, and Enter on one approves the tool
 // call. The capture error stays wrapped, so a session that is gone is still
 // recognized as gone.
 func (t *Tmux) pendingPromptRecheck(session string) func(target string) error {
 	return func(target string) error {
-		err := t.checkNoApprovalPromptIn(session, target)
+		err := t.checkNothingAwaitsHumanIn(session, target)
 		if err == nil || errors.Is(err, runtime.ErrPendingInteraction) {
 			return err
 		}
@@ -4596,22 +4596,33 @@ var claudeBusySpinnerRe = regexp.MustCompile(`\([0-9]+[ms][^)]*[·•]`)
 // so a menu left in scrollback by an earlier turn must not count.
 const openMenuObservationLines = 20
 
-// menuChatOptionRe matches the last option every Claude Code AskUserQuestion
-// menu ends with ("4. Chat about this"), with or without the selection cursor.
+// openMenuFooterLines is how many non-empty lines a menu's key-hint footer may
+// take at the bottom of the screen: one, or more when a narrow pane wraps it.
+const openMenuFooterLines = 3
+
+// menuFooterRe matches the key hints that close a Claude Code 2.1.353+ menu or
+// dialog ("... enter to select · esc to cancel"), at the end of the screen.
+var menuFooterRe = regexp.MustCompile(`(?i)\benter to (?:select|submit|confirm) ·(?:.*·)? esc to cancel$`)
+
+// menuChatOptionRe matches the last option of an AskUserQuestion menu up to
+// Claude Code 2.1.302 ("4. Chat about this"), with or without the cursor.
 var menuChatOptionRe = regexp.MustCompile(`^(?:❯\s*)?[0-9]+\.\s+Chat about this$`)
 
 // paneShowsOpenMenu reports whether the bottom of the captured pane is an open
-// Claude Code selection menu (AskUserQuestion or a tool-permission dialog)
-// that is waiting for a human. Such a menu paints its highlighted option as
-// "❯ 1. <label>", which starts with the ready-prompt prefix, and shows no
-// "esc to interrupt" footer, so neither the prompt scan nor
-// paneContainsBusyIndicator can tell it from an idle prompt; and text typed
-// into it is recorded as the human's answer (ga-0kr62ou).
+// Claude Code selection menu (AskUserQuestion or a dialog) that is waiting for
+// a human. Such a menu paints its highlighted option as "❯ 1. <label>", which
+// starts with the ready-prompt prefix, and shows no "esc to interrupt" footer,
+// so neither the prompt scan nor paneContainsBusyIndicator can tell it from an
+// idle prompt; and text typed into it is recorded as the human's answer
+// (ga-0kr62ou).
 //
-// Both markers are anchored at the start of a line, so agent prose that merely
-// quotes them ("⏺ the footer says Enter to select ...") does not match.
+// The older markers are anchored at the start of a line and the newer footer at
+// the end of the screen, so agent prose that merely quotes them above the input
+// box does not match. Screen text changes between releases; claudeWaiting does
+// not depend on it.
 func paneShowsOpenMenu(lines []string) bool {
 	seen := 0
+	footer := ""
 	for i := len(lines) - 1; i >= 0 && seen < openMenuObservationLines; i-- {
 		trimmed := strings.TrimSpace(strings.ReplaceAll(lines[i], "\u00a0", " "))
 		if trimmed == "" {
@@ -4621,18 +4632,14 @@ func paneShowsOpenMenu(lines []string) bool {
 		if strings.HasPrefix(trimmed, "Enter to select") || menuChatOptionRe.MatchString(trimmed) {
 			return true
 		}
+		if seen <= openMenuFooterLines {
+			footer = strings.TrimSpace(trimmed + " " + footer)
+			if menuFooterRe.MatchString(footer) {
+				return true
+			}
+		}
 	}
 	return false
-}
-
-// HasOpenMenu reports whether the session's pane currently shows an open
-// selection menu (see paneShowsOpenMenu).
-func (t *Tmux) HasOpenMenu(session string) (bool, error) {
-	lines, err := t.CapturePaneLines(session, promptObservationLines)
-	if err != nil {
-		return false, err
-	}
-	return paneShowsOpenMenu(lines), nil
 }
 
 // paneContainsBusyIndicator checks captured pane lines for signs that the agent

@@ -1312,13 +1312,13 @@ func describeWorkerPendingInteraction(pending *worker.PendingInteraction) string
 }
 
 // refuseOrQueueNudgeBehindPendingInteraction handles a nudge to a session that
-// is waiting on a permission prompt: wait-idle queues it for delivery after
-// the prompt is answered; immediate fails with an explanation.
+// is waiting on its human (a permission prompt, an open question): wait-idle
+// queues it for delivery after the answer; immediate fails with an explanation.
 func refuseOrQueueNudgeBehindPendingInteraction(target nudgeTarget, store beads.Store, sp runtime.Provider, message string, mode nudgeDeliveryMode, jsonOutput bool, what string, stdout, stderr io.Writer) int {
 	if mode == nudgeDeliveryWaitIdle {
 		return queueSessionNudgeWithWorker(target, store, sp, message, mode, jsonOutput, worker.NudgeUndeliveredPendingInteraction, stdout, stderr)
 	}
-	fmt.Fprintf(stderr, "gc session nudge: %s is waiting on a permission prompt (%s); typing now would answer it. Approve or deny it first (POST .../session/{id}/respond), or retry with --delivery=wait-idle or --delivery=queue to deliver after it is answered\n", target.agentKey(), what) //nolint:errcheck
+	fmt.Fprintf(stderr, "gc session nudge: %s is waiting on its human, at a permission prompt or an open question (%s); typing now would answer it. Answer it first (a permission prompt: POST .../session/{id}/respond), or retry with --delivery=wait-idle or --delivery=queue to deliver after it is answered\n", target.agentKey(), what) //nolint:errcheck
 	return 1
 }
 
@@ -1961,7 +1961,7 @@ func tryDeliverQueuedNudgesByPoller(target nudgeTarget, store, sessStore beads.S
 	})
 	if err != nil {
 		if errors.Is(err, runtime.ErrNudgeDeferred) {
-			// The session shows an open selection menu (ga-0kr62ou): not a
+			// The session may be waiting on its human (ga-0kr62ou): not a
 			// failure and not an attempt, just not now. Keep the reminders
 			// queued; the poller retries on its next round.
 			if recErr := releaseQueuedNudgeClaims(target.cityPath, queuedNudgeIDs(items)); recErr != nil {

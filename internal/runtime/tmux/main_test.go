@@ -36,6 +36,11 @@ func TestMain(m *testing.M) {
 		panic("tmux tests: configuring tmux test env: " + err.Error())
 	}
 
+	// No test reads the developer's own Claude state: one of their sessions
+	// waiting on a question would change what a fake executor is asked.
+	_ = os.Unsetenv(claudeConfigDirEnv)
+	userHomeDir = func() (string, error) { return tmuxSocketParent, nil }
+
 	if _, err := exec.LookPath("tmux"); err == nil {
 		tmuxtest.KillAllTestSessions(mainTB{})
 	}

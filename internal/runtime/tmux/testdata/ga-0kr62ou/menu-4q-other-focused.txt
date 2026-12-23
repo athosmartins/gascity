@@ -1,0 +1,14 @@
+─────────────────────────────────────────────────────────────
+  Ask  Acesso   Campanha   Envio   Ficha   Submit
+
+  │ A ficha do lote 000-000-000 não mostra as plantas
+  │ porque a pasta só cita os lotes seis, sete e oito. O
+  │ cartão de exemplo lista sete, oito e nove. O nove é do
+  │ mesmo prédio?
+    1. Sim, é o mesmo
+       ganha a planta; perde nada
+    2. Não sei
+       ganha cautela; perde a planta
+  ❯ 3. Type something else
+
+  enter to submit · ctrl+g to edit in Vim · esc to cancel

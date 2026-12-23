@@ -1,0 +1,12 @@
+─────────────────────────────────────────────────────────────
+  Ask  Acesso   Campanha   Envio   Ficha   Submit
+
+  Acesso:    Not answered
+  Campanha:  Not answered
+  Envio:     Not answered
+  Ficha:     Not answered
+
+  ❯ 1. Submit answers
+    2. Cancel
+
+  ←/→ to switch · enter to select · esc to cancel
