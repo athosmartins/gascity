@@ -1,0 +1,15 @@
+─────────────────────────────────────────────────────────────
+  Ask · Ficha
+
+  │ A ficha do lote 000-000-000 não mostra as plantas
+  │ porque a pasta só cita os lotes seis, sete e oito. O
+  │ cartão de exemplo lista sete, oito e nove, e a
+  │ conferência de ontem não encontrou o nove em lugar
+  │ nenhum. O nove é do mesmo prédio ou de outro?
+  ❯ 1. Sim, é o mesmo
+       ganha a planta; perde nada
+    2. Não sei
+       ganha cautela; perde a planta
+    3. Type something else
+
+  ↑/↓ to navigate · enter to select · esc to cancel

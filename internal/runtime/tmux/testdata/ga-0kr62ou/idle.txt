@@ -1,0 +1,7 @@
+─────────────────────────────────────────────────────────────
+❯ Try "how does <filepath> work?"
+─────────────────────────────────────────────────────────────
+  👥 0 workers · 🚦 running 2/3 abc123def456abc123
+  [Opus 5.6] ctx: 23.0% (230k/1000k)
+  💬 mensagem anterior de exemplo
+  ⏵⏵ accept edits on (shift+tab to cycle) · ← 1 agent

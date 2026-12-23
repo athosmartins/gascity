@@ -1,0 +1,17 @@
+─────────────────────────────────────────────────────────────
+  Ask  Acesso   Campanha   Envio   Ficha   Submit
+
+  │ Setenta e cinco painéis de exemplo abrem sem login para
+  │ quem tiver o link, e vinte e um têm nome de base de
+  │ contatos ou documento. Nos últimos trinta dias só um
+  │ teve visita. Fecho o acesso?
+  ❯ 1. Fechar todos (Recomendado)
+       ganha proteção; perde o link público de quem usa
+       hoje
+    2. Fechar só os 21
+       ganha rapidez; perde cobertura dos outros painéis
+    3. Deixar como está
+       ganha nada muda; perde a proteção
+    4. Type something else
+
+  ←/→ to switch · enter to select · esc to cancel
