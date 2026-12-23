@@ -14,6 +14,8 @@ import (
 	"fmt"
 	"log"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gastownhall/gascity/internal/beadmeta"
@@ -661,9 +663,9 @@ func (m *Manager) transportForBead(b beads.Bead, sessName string) (string, bool)
 			return transport, true
 		}
 	}
-	if m.sp != nil && m.sp.IsRunning(sessName) {
-		return "", false
-	}
+	// Default transport. No runtime probe here: the listing asks about liveness
+	// once, in EnrichInfo, and only for sessions that claim to be active
+	// (ga-8iup13o).
 	return "", false
 }
 
@@ -695,9 +697,7 @@ func (m *Manager) transportForInfo(info Info) (string, bool) {
 			return transport, true
 		}
 	}
-	if m.sp != nil && m.sp.IsRunning(info.SessionName) {
-		return "", false
-	}
+	// Default transport, without a runtime probe (see transportForBead).
 	return "", false
 }
 
@@ -2063,12 +2063,42 @@ func (m *Manager) EnrichInfo(info Info) Info {
 	return info
 }
 
+// listProbeConcurrency bounds how many sessions EnrichInfos asks the runtime
+// about at the same time. The per-session questions (is it running, is it
+// attached, when was it last active) are subprocess or network round trips on
+// real providers (tmux, ssh, k8s), so asking one session after the other makes
+// a listing cost N x latency (ga-8iup13o).
+const listProbeConcurrency = 8
+
 // EnrichInfos applies EnrichInfo to each element in place and returns the same
 // slice, for the list read path (filter the persisted projection first, then
-// enrich the survivors — matching ListFullFromBeads' order).
+// enrich the survivors). Up to listProbeConcurrency elements are resolved at
+// once; order is preserved. A panic in a worker is re-raised on the calling
+// goroutine, so callers that recover see it as they would from a serial loop.
 func (m *Manager) EnrichInfos(infos []Info) []Info {
-	for i := range infos {
-		infos[i] = m.EnrichInfo(infos[i])
+	var (
+		next     atomic.Int64
+		wg       sync.WaitGroup
+		panicked sync.Once
+		panicVal any
+	)
+	for range min(listProbeConcurrency, len(infos)) {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			defer func() {
+				if r := recover(); r != nil {
+					panicked.Do(func() { panicVal = r })
+				}
+			}()
+			for i := int(next.Add(1)) - 1; i < len(infos); i = int(next.Add(1)) - 1 {
+				infos[i] = m.EnrichInfo(infos[i])
+			}
+		}()
+	}
+	wg.Wait()
+	if panicVal != nil {
+		panic(panicVal)
 	}
 	return infos
 }
