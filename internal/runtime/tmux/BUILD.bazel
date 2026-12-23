@@ -5,6 +5,7 @@ go_library(
     srcs = [
         "adapter.go",
         "agent_slice.go",
+        "claude_wait.go",
         "composer_clear.go",
         "cutover.go",
         "interaction.go",

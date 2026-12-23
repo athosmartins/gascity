@@ -93,10 +93,11 @@ var ErrRuntimeUnavailable = errors.New("runtime unavailable: liveness observatio
 var ErrRelaunchUnsupported = errors.New("runtime does not support warm-box relaunch")
 
 // ErrNudgeDeferred reports that a nudge was NOT typed into the session because
-// its terminal shows an open selection menu (an AskUserQuestion, a tool
-// permission dialog). Text typed there is taken as the human's answer, so the
-// caller must keep the message queued and retry later (ga-0kr62ou).
-var ErrNudgeDeferred = errors.New("nudge deferred: session shows an open selection menu")
+// the session may be waiting on its human: an open selection menu (an
+// AskUserQuestion, a dialog), the agent saying it waits, or that not being
+// checkable. Text typed there is taken as the human's answer, so the caller
+// must keep the message queued and retry later (ga-0kr62ou).
+var ErrNudgeDeferred = errors.New("nudge deferred: session may be waiting on its human")
 
 // IsSessionGone reports whether err represents a "the session is not
 // there" condition — either ErrSessionNotFound or the legacy provider
