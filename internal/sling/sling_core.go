@@ -936,6 +936,10 @@ func validateBuiltInRouteStoreReachable(deps SlingDeps, beadID string, a config.
 	if agentutil.AgentReachesWorkflowStore(deps.StoreRef, &a, deps.CityPath, deps.Cfg) {
 		return nil
 	}
+	// empty → the target's store is known and is not this one: the cross-store refusal below; failed (its work_dir template does not expand) → refuse and name the template error, never claim a store it may not read.
+	if err := agentutil.AgentStoreClassificationError(&a, deps.CityPath, deps.Cfg); err != nil {
+		return fmt.Errorf("gc sling: refusing route for bead %s: cannot tell which store target %q reads: %w", beadID, a.QualifiedName(), err)
+	}
 	return &CrossStoreRouteError{
 		BeadID:            beadID,
 		StoreRef:          deps.StoreRef,

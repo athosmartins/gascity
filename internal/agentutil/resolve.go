@@ -265,9 +265,12 @@ func NormalizePoolRouteTarget(cfg *config.City, target string) string {
 	return target
 }
 
-// AgentReachesWorkflowStore reports whether an agent's scale_check can read
-// beads from storeRef. storeRef uses the workflow store format: "city:<name>"
-// for the HQ store and "rig:<name>" for rig stores.
+// AgentReachesWorkflowStore reports whether an agent's bd context reads beads
+// from storeRef. storeRef uses the workflow store format: "city:<name>" for the
+// HQ store and "rig:<name>" for rig stores. City-scoped agents read every store;
+// others read the rig named by their dir or, when dir-less, the rig containing
+// the directory their work_dir resolves to (workdir.RoutingRigName). An agent
+// whose rig cannot be told reads none.
 func AgentReachesWorkflowStore(storeRef string, agentCfg *config.Agent, cityPath string, cfg *config.City) bool {
 	if cfg == nil || agentCfg == nil {
 		return true
@@ -281,11 +284,34 @@ func AgentReachesWorkflowStore(storeRef string, agentCfg *config.Agent, cityPath
 	if AgentIsCrossStoreEligible(agentCfg) {
 		return true
 	}
-	agentRig := workdirutil.RoutingRigName(cityPath, *agentCfg, cfg.Rigs)
+	// empty → no rig found for the agent: the city store only; failed (the work_dir template does not expand) → the agent's store is unknown, so it reaches none and AgentStoreClassificationError says why.
+	agentRig, err := routingRigName(agentCfg, cityPath, cfg)
+	if err != nil {
+		return false
+	}
 	if agentRig == "" {
 		return strings.HasPrefix(storeRef, "city:")
 	}
 	return storeRef == "rig:"+agentRig
+}
+
+// AgentStoreClassificationError reports why the store that agentCfg reads cannot
+// be determined from its config, or nil when it can. A caller that refuses a
+// route because AgentReachesWorkflowStore returned false uses it to tell "reads
+// another store" from "cannot tell".
+func AgentStoreClassificationError(agentCfg *config.Agent, cityPath string, cfg *config.City) error {
+	if cfg == nil || agentCfg == nil || AgentIsCrossStoreEligible(agentCfg) {
+		return nil
+	}
+	// empty → the rig is known (possibly none): nil; failed → the reason is returned.
+	_, err := routingRigName(agentCfg, cityPath, cfg)
+	return err
+}
+
+// routingRigName is workdir.RoutingRigName with the effective city name, the one
+// session start uses to expand work_dir templates.
+func routingRigName(agentCfg *config.Agent, cityPath string, cfg *config.City) (string, error) {
+	return workdirutil.RoutingRigName(cityPath, workdirutil.CityName(cityPath, cfg), *agentCfg, cfg.Rigs)
 }
 
 // AgentIsCrossStoreEligible reports whether an agent may discover and serve
@@ -297,13 +323,17 @@ func AgentIsCrossStoreEligible(agentCfg *config.Agent) bool {
 	return agentCfg != nil && strings.TrimSpace(agentCfg.Scope) == "city"
 }
 
-// AgentReachableStoreLabel returns the workflow store ref an agent's
-// scale_check reads, for use in cross-store routing diagnostics.
+// AgentReachableStoreLabel returns the workflow store ref an agent's bd context
+// reads, for use in cross-store routing diagnostics.
 func AgentReachableStoreLabel(agentCfg *config.Agent, cityPath, cityName string, cfg *config.City) string {
 	if cfg == nil || agentCfg == nil {
 		return ""
 	}
-	agentRig := workdirutil.RoutingRigName(cityPath, *agentCfg, cfg.Rigs)
+	// empty → no rig found: the city store; failed → "<unknown store>", never a city or rig ref.
+	agentRig, err := routingRigName(agentCfg, cityPath, cfg)
+	if err != nil {
+		return "<unknown store>"
+	}
 	if agentRig == "" {
 		cn := strings.TrimSpace(cityName)
 		if cn == "" {

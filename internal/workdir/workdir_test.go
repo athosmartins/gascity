@@ -292,6 +292,16 @@ func TestConfiguredRigNameMatchesSymlinkAliasPath(t *testing.T) {
 	}
 }
 
+// routingRig is RoutingRigName for a work_dir that must expand.
+func routingRig(t *testing.T, cityPath string, a config.Agent, rigs []config.Rig) string {
+	t.Helper()
+	got, err := RoutingRigName(cityPath, "test-city", a, rigs)
+	if err != nil {
+		t.Fatalf("RoutingRigName(): %v", err)
+	}
+	return got
+}
+
 func TestRoutingRigNameFallsBackToWorkDirWhenDirLess(t *testing.T) {
 	cityPath := t.TempDir()
 	rigPath := filepath.Join(cityPath, "whatsapp_automation")
@@ -303,7 +313,7 @@ func TestRoutingRigNameFallsBackToWorkDirWhenDirLess(t *testing.T) {
 	// only field carrying a real filesystem location, and it commonly
 	// points at a subdirectory of the rig (crew/worker), not the rig root
 	// itself.
-	got := RoutingRigName(cityPath, config.Agent{
+	got := routingRig(t, cityPath, config.Agent{
 		Name:    "wa-worker",
 		WorkDir: filepath.Join(rigPath, "crew", "worker"),
 	}, []config.Rig{{Name: "whatsapp_automation", Path: rigPath}})
@@ -319,15 +329,30 @@ func TestRoutingRigNameWorkDirFallbackPicksMostSpecificRig(t *testing.T) {
 	if err := os.MkdirAll(innerPath, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	got := RoutingRigName(cityPath, config.Agent{
-		Name:    "worker",
-		WorkDir: filepath.Join(innerPath, "crew", "worker"),
-	}, []config.Rig{
-		{Name: "outer", Path: outerPath},
-		{Name: "inner", Path: innerPath},
-	})
-	if got != "inner" {
-		t.Fatalf("RoutingRigName() = %q, want %q (most specific containing rig)", got, "inner")
+	outer, inner := config.Rig{Name: "outer", Path: outerPath}, config.Rig{Name: "inner", Path: innerPath}
+	// Both orders: with only one, "the first (or last) containing rig wins" passes.
+	for _, rigs := range [][]config.Rig{{outer, inner}, {inner, outer}} {
+		got := routingRig(t, cityPath, config.Agent{
+			Name:    "worker",
+			WorkDir: filepath.Join(innerPath, "crew", "worker"),
+		}, rigs)
+		if got != "inner" {
+			t.Fatalf("RoutingRigName(%s first) = %q, want %q (most specific containing rig)", rigs[0].Name, got, "inner")
+		}
+	}
+}
+
+func TestRoutingRigNameReturnsErrorForUnexpandableWorkDir(t *testing.T) {
+	rigs := []config.Rig{{Name: "demo", Path: "/c/demo"}}
+	agent := config.Agent{Name: "a", WorkDir: "{{.Nope}}/demo"}
+	got, err := RoutingRigName("/c", "test-city", agent, rigs)
+	if err == nil || got != "" {
+		t.Fatalf("RoutingRigName() = %q, %v; want \"\" and an error", got, err)
+	}
+	// An agent that names its rig via Dir never reads work_dir.
+	agent.Dir = "demo"
+	if got := routingRig(t, "/c", agent, rigs); got != "demo" {
+		t.Fatalf("RoutingRigName() = %q, want %q (Dir wins, work_dir unread)", got, "demo")
 	}
 }
 
@@ -340,7 +365,7 @@ func TestRoutingRigNameDirWinsOverWorkDir(t *testing.T) {
 	// An agent that names its rig via Dir resolves exactly as
 	// ConfiguredRigName does; WorkDir is never consulted.
 	agent := config.Agent{Name: "a", Dir: "alpha", WorkDir: filepath.Join(rigs[1].Path, "crew", "x")}
-	if got := RoutingRigName(cityPath, agent, rigs); got != "alpha" {
+	if got := routingRig(t, cityPath, agent, rigs); got != "alpha" {
 		t.Fatalf("RoutingRigName() = %q, want %q (Dir wins)", got, "alpha")
 	}
 }
@@ -350,7 +375,7 @@ func TestConfiguredRigNameDirLessNoWorkDirStillEmpty(t *testing.T) {
 	if got != "" {
 		t.Fatalf("ConfiguredRigName() = %q, want empty for an agent with neither Dir nor WorkDir", got)
 	}
-	if got := RoutingRigName(t.TempDir(), config.Agent{Name: "city-scoped"}, []config.Rig{{Name: "demo", Path: "/anywhere"}}); got != "" {
+	if got := routingRig(t, t.TempDir(), config.Agent{Name: "city-scoped"}, []config.Rig{{Name: "demo", Path: "/anywhere"}}); got != "" {
 		t.Fatalf("RoutingRigName() = %q, want empty for an agent with neither Dir nor WorkDir", got)
 	}
 }
@@ -377,7 +402,7 @@ func TestConfiguredRigNameDirLessAgentWithRigWorkDirStaysCityScoped(t *testing.T
 		t.Fatalf("ConfiguredRigName() = %q, want empty: a dir-less agent is city-scoped even with a rig work_dir (see incident note)", got)
 	}
 	// ...while the routing view of the same agent still sees the rig.
-	if got := RoutingRigName(cityPath, agent, rigs); got != "whatsapp_automation" {
+	if got := routingRig(t, cityPath, agent, rigs); got != "whatsapp_automation" {
 		t.Fatalf("RoutingRigName() = %q, want %q", got, "whatsapp_automation")
 	}
 }
